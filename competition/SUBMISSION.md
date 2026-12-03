@@ -8,7 +8,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Track: opt-inkling
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
+- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: @czhou578
 - Branch of the public fork that holds the final code: <!-- for example work -->
@@ -43,3 +43,4 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @raylin01, 2026-12-01
+- Rules read and accepted by: @czhou578, 2026-12-01
