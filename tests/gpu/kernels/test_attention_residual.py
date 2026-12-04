@@ -51,18 +51,36 @@ def _forward(module, block_states, partial) -> torch.Tensor:
     return torch.stack(_block_attention_residual_forward(module, block_states, partial))
 
 
+def _probe(shape) -> torch.Tensor:
+    return torch.randn(shape, device=DEV, generator=torch.Generator(device=DEV).manual_seed(1))
+
+
 def _run(module, leaf, block_states, partial, knob: str) -> tuple[torch.Tensor, ...]:
     """``(output, gradient of the block states' leaf, partial gradient)`` under a fixed probe, the knob at ``knob``."""
     os.environ[KNOB] = knob
     try:
         leaf.grad = partial.grad = None
         out = _forward(module, block_states, partial)
-        probe = torch.randn(out.shape, device=DEV, generator=torch.Generator(device=DEV).manual_seed(1))
-        (out * probe).sum().backward()
+        (out * _probe(out.shape)).sum().backward()
         leaf_grad = torch.zeros_like(leaf) if leaf.grad is None else leaf.grad.clone()
         return out.detach(), leaf_grad, partial.grad.clone()
     finally:
         os.environ.pop(KNOB)
+
+
+def _reference(module, leaf, partial, lead: int) -> tuple[torch.Tensor, ...]:
+    """:func:`_run`'s three tensors in fp64, from upstream's formula: an unweighted RMS norm over every state, scores at
+    ``hidden ** -0.5`` and a softmax over the states."""
+    leaf, partial = leaf.detach().double().requires_grad_(), partial.detach().double().requires_grad_()
+    message = isinstance(module, loop_modeling.Inkling2LoopMessageAttentionResidual)
+    queries = (module.query[3] if message else module.query.view(-1, HIDDEN)).double()
+    stacked = torch.cat([leaf[..., lead:, :], partial.unsqueeze(-2)], dim=-2)
+    normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + module.norm.eps)
+    weights = (normed @ queries.T * HIDDEN**-0.5).softmax(dim=-2)
+    out = weights.transpose(-1, -2) @ normed
+    out = out if message else out.movedim(-2, 0)
+    (out * _probe(out.shape)).sum().backward()
+    return out.detach(), leaf.grad, partial.grad
 
 
 def _states(n_blocks: int, block_dtype, partial_dtype, *, sliced: bool):
@@ -79,6 +97,8 @@ def _states(n_blocks: int, block_dtype, partial_dtype, *, sliced: bool):
 
 
 def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype, *, sliced: bool) -> None:
+    """The kernel's output and gradients sit as close to an fp64 reference as the matmuls' do: both sum in fp32 in
+    different orders, so neither matches the other bit for bit."""
     leaf, block_states, partial = _states(n_blocks, block_dtype, partial_dtype, sliced=sliced)
     apply = attention_residual._AttentionResidual.apply
     with patch.object(attention_residual._AttentionResidual, "apply", wraps=apply) as fused:
@@ -86,13 +106,16 @@ def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype,
         assert fused.call_count == 1, "the kernel did not run with the knob on"
         eager = _run(module, leaf, block_states, partial, "0")
         assert fused.call_count == 1, "the kernel ran with the knob off"
-    torch.testing.assert_close(kernel[0], eager[0], rtol=1e-5, atol=1e-5)
-    # A gradient in bf16 is the same fp32 sum rounded, so it may land one bf16 step away.
-    for got, want in zip(kernel[1:], eager[1:], strict=True):
-        if got.dtype == torch.bfloat16:
-            torch.testing.assert_close(got.float(), want.float(), rtol=1.6e-2, atol=1e-3)
-        else:
-            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
+    reference = _reference(module, leaf, partial, 2 if sliced else 0)
+    for name, got, want, exact in zip(("output", "block grad", "partial grad"), kernel, eager, reference, strict=True):
+        assert got.dtype == want.dtype and got.shape == want.shape, name
+        if not exact.numel():
+            continue
+        kernel_error = (got.double() - exact).abs().max().item()
+        eager_error = (want.double() - exact).abs().max().item()
+        floor = 1e-6 * exact.abs().max().item()
+        log(f"    {name}: kernel {kernel_error:.2e}, matmuls {eager_error:.2e} off fp64")
+        assert kernel_error <= 2 * eager_error + floor, f"{name}: kernel {kernel_error:.3g}, matmuls {eager_error:.3g}"
     if sliced:
         assert not kernel[1][..., :2, :].any(), "a gradient reached the blocks before the slice"
 
