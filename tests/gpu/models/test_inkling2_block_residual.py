@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
-residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+residual, 8,192 tokens, one and three frozen queries: the toolkit's forward, the fused kernel, matches upstream's
+residual, which transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
 
 import time
 from types import SimpleNamespace
@@ -37,6 +37,8 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     module = Inkling2BlockAttentionResidual(config, num_queries=num_queries).to(DEV)
     generator = torch.Generator(device=DEV).manual_seed(num_queries)
     torch.nn.init.normal_(module.query, std=1.0, generator=generator)
+    # Frozen, as under LoRA, so the toolkit's forward runs the fused kernel; trainable queries run the matmuls.
+    module.query.requires_grad_(False)
     # The decoder hands the finished blocks in the run dtype and the partial block in fp32.
     block_states = torch.randn(
         1, TOKENS, BLOCKS, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=generator
