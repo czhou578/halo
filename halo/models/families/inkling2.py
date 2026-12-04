@@ -66,8 +66,9 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype)).float()
 
 
-# Set by the looped decoder layer's forward on its q, k and v message gates for one layer call: the three take the same
-# hidden state, so the first gate's norm of it serves the other two.
+# Set by the looped decoder layer's forward on its q, k and v message gates for one layer call. A sliding looped layer
+# hands the three one hidden state, so the first gate's norm of it serves the other two; a full looped layer hands each
+# its own, and each takes its own norm.
 _SHARED_HIDDEN_NORM_ATTR = "_inkling2_shared_hidden_norm"
 _QKV_MESSAGE_GATES = ("q_message_gate", "k_message_gate", "v_message_gate")
 

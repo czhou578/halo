@@ -42,10 +42,16 @@ def test_the_k_and_v_gates_reuse_the_q_gates_hidden_norm(model):
     model(input_ids=input_ids, use_cache=False).logits.square().mean().backward()
 
     assert gate_calls
+    modules = dict(model.named_modules())
+    shared = 0
     for name, calls in gate_calls.items():
-        # The q and MLP gates norm hidden state and message; k and v norm only their message.
-        per_call = 2 if name.endswith(("q_message_gate", "mlp_message_gate")) else 1
-        assert norm_calls[name] == per_call * calls, name
+        # A sliding looped layer hands its q, k and v gates one hidden state: the q and MLP gates norm hidden state
+        # and message, k and v only their message. A full looped layer's q, k and v inputs differ, so each norms both.
+        layer = type(modules[name.rpartition(".")[0]]).__name__
+        reuses = layer.endswith("SlidingLoopDecoderLayer") and name.endswith(("k_message_gate", "v_message_gate"))
+        shared += reuses
+        assert norm_calls[name] == (1 if reuses else 2) * calls, name
+    assert shared, "premise: the tiny model has a sliding looped layer"
 
 
 def test_the_shared_norm_and_fused_projection_match_the_upstream_gate(model):
