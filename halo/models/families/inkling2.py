@@ -1,10 +1,12 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
+per-head clips and norms of the attention projections on one fused kernel."""
 
 from __future__ import annotations
 
 import functools
+import logging
 import math
 
 import torch
@@ -13,11 +15,17 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.head_norm import HeadNorm, uses_head_norm_kernel, warm_head_norm_kernels
+from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -31,6 +39,27 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# The state and scale dtypes the head-norm kernel runs on, each warmed at load.
+_HEAD_NORM_DTYPES = (torch.bfloat16, torch.float32)
+# The reason of a call with the knob off, off CUDA or empty: expected, so never logged.
+_EXPECTED_HEAD_NORM_FALLBACK = "the knob off, off CUDA or empty"
+# Each family's copy of a class, Inkling 2's then Inkling-2-Mini's.
+_L2_CLIPS = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
+_SCALED_L2_CLIPS = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+_LOG_SCALED_L2_CLIPS = (inkling2_modeling.Inkling2LogScaledL2Clip, inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip)
+_RMS_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+_PROJECTIONS = (
+    inkling2_modeling.Inkling2QueryProjection,
+    inkling2_modeling.Inkling2KeyValueProjection,
+    inkling2_loop_modeling.Inkling2LoopQueryProjection,
+    inkling2_loop_modeling.Inkling2LoopKeyValueProjection,
+)
+_RELATIVE_POSITION_BIASES = (
+    inkling2_modeling.Inkling2RelativePositionBias,
+    inkling2_loop_modeling.Inkling2LoopRelativePositionBias,
+)
+
+_warned_head_norm_fallbacks: set[str] = set()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -106,6 +135,77 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+def _resolve_head_norm(norm: nn.Module) -> tuple[HeadNorm, torch.Tensor | None] | None:
+    """The kernel's norm and the scale computing ``norm``'s forward, or None for a module it does not compute."""
+    if isinstance(norm, _LOG_SCALED_L2_CLIPS):
+        log_scale = norm.log_scale
+        head_norm = HeadNorm.l2_clip(
+            norm.l2_clip.threshold, log_scale.log_scaling_alpha, log_scale.log_scaling_n_floor
+        )
+        return head_norm, norm.scale
+    if isinstance(norm, _SCALED_L2_CLIPS):
+        return HeadNorm.l2_clip(norm.threshold), norm.scale
+    if isinstance(norm, _L2_CLIPS):
+        return HeadNorm.l2_clip(norm.threshold), None
+    if isinstance(norm, _RMS_NORMS):
+        return HeadNorm.rms(norm.eps), None
+    return None
+
+
+def _head_norm_fallback(
+    resolved: tuple[HeadNorm, torch.Tensor | None] | None, states: torch.Tensor, position_ids: torch.Tensor | None
+) -> str | None:
+    """Why this call runs the norm module eagerly, or None for the kernel."""
+    if not uses_head_norm_kernel() or not states.is_cuda or states.numel() == 0:
+        return _EXPECTED_HEAD_NORM_FALLBACK
+    if resolved is None:
+        return "a norm module the kernel does not compute"
+    head_norm, scale = resolved
+    if scale is not None and scale.requires_grad:
+        return "a trainable scale, whose gradient the kernel does not compute"
+    if states.dim() != 4 or states.dtype not in _HEAD_NORM_DTYPES:
+        return f"{states.dtype} states of {states.dim()} dimensions (bf16 or fp32, [batch, seq, heads, width])"
+    if scale is not None and scale.dtype not in _HEAD_NORM_DTYPES:
+        return f"a {scale.dtype} scale (bf16 or fp32)"
+    if head_norm.log_alpha is not None and (position_ids.dim() != 2 or position_ids.dtype != torch.long):
+        return f"{position_ids.dtype} position_ids of {position_ids.dim()} dimensions (int64, [batch, seq])"
+    return None
+
+
+def _head_norm(
+    norm: nn.Module, states: torch.Tensor, position_ids: torch.Tensor | None = None, *, heads_major: bool = False
+) -> torch.Tensor:
+    """``norm(states[, position_ids])`` on the fused kernel where it runs, laid out ``[batch, heads, seq, width]``
+    under ``heads_major``, else on the module."""
+    resolved = _resolve_head_norm(norm)
+    reason = _head_norm_fallback(resolved, states, position_ids)
+    if reason is None:
+        head_norm, scale = resolved
+        positions = None if head_norm.log_alpha is None else position_ids
+        return head_norm(states, scale, positions, heads_major=heads_major)
+    if reason != _EXPECTED_HEAD_NORM_FALLBACK and is_global_main_process():
+        warn_once(
+            logger, _warned_head_norm_fallbacks, reason, "Inkling 2's attention head norms run eagerly on %s.", reason
+        )
+    return norm(states) if position_ids is None else norm(states, position_ids)
+
+
+def _query_projection_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """Upstream's, the clip on :func:`_head_norm` and written heads-major, as the attention reads it."""
+    states = self.linear(hidden_states)
+    states = states.view(*states.shape[:-1], -1, self.head_dim)
+    return _head_norm(self.norm, states, position_ids, heads_major=True).transpose(1, 2)
+
+
+@takes_legacy_cache_names
+def _key_value_projection_forward(self, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+    """Upstream's, the key's clip or the value's norm on :func:`_head_norm` and written heads-major."""
+    states = self.linear(hidden_states)
+    states = self.sconv(states, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+    states = states.view(*states.shape[:-1], -1, self.head_dim)
+    return _head_norm(self.norm, states, heads_major=True).transpose(1, 2)
+
+
 def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
@@ -119,7 +219,7 @@ def _relative_position_bias_forward(upstream):
                 relative_distance = positions[:, None] - positions[None, :]
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-        relative_states = self.norm(relative_states, position_ids)
+        relative_states = _head_norm(self.norm, relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
         return (relative_states @ self.proj).transpose(1, 2)
 
@@ -275,6 +375,7 @@ def _dynamic_short_convolution_forward(upstream):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+_KEY_VALUE_PROJECTION_PARAMETERS = ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -306,6 +407,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
+        cls("QueryProjection").forward, ("self", "hidden_states", "position_ids"), "_query_projection_forward"
+    )
+    verify_upstream_parameters(
+        cls("KeyValueProjection").forward, _KEY_VALUE_PROJECTION_PARAMETERS, "_key_value_projection_forward"
+    )
+    verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
@@ -316,6 +423,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
+    patch_layer_forward(cls("QueryProjection"), _query_projection_forward)
+    patch_layer_forward(cls("KeyValueProjection"), _key_value_projection_forward)
     patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
@@ -325,8 +434,39 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def head_norm_layouts(model: nn.Module) -> set[tuple[HeadNorm, int, bool]]:
+    """``(norm, width, scaled)`` of each attention projection's and relative-logits' head norm of ``model`` that the
+    kernel computes."""
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, _PROJECTIONS):
+            width = module.head_dim
+        elif isinstance(module, _RELATIVE_POSITION_BIASES):
+            width = module.proj.shape[0]
+        else:
+            continue
+        resolved = _resolve_head_norm(module.norm)
+        if resolved is not None:
+            layouts.add((resolved[0], width, resolved[1] is not None))
+    return layouts
+
+
+def warm_inkling2_head_norms(model: nn.Module) -> None:
+    """Compile the head-norm kernel's forward and backward for each layout of ``model`` on the current CUDA device,
+    over bf16 or fp32 states and scale, so no step compiles one. Rank-local; a no-op with the knob off or no CUDA."""
+    if not uses_head_norm_kernel() or not torch.cuda.is_available():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    for head_norm, width, scaled in sorted(head_norm_layouts(model), key=str):
+        for dtype in _HEAD_NORM_DTYPES:
+            for scale_dtype in _HEAD_NORM_DTYPES if scaled else (None,):
+                # The head count is a runtime argument: one head compiles what every layer runs.
+                warm_head_norm_kernels(device, head_norm, 1, width, dtype, scale_dtype)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(warm_inkling2_head_norms)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
