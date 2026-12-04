@@ -174,7 +174,8 @@ def launch_key_findings() -> list[str]:
     device = torch.device("cpu")
     with recorded_launch_keys(KERNELS) as launches:
         warm_inkling2_short_convolutions(model, device)
-        warm = {(name, key) for name, _, key in launches}
+        # A key holds lists, so it is compared by its repr.
+        warm = {(name, repr(key)) for name, _, key in launches}
         launches.clear()
         for dtype in (torch.bfloat16, torch.float32):
             for case in (
@@ -189,6 +190,6 @@ def launch_key_findings() -> list[str]:
         {
             f"{name} launched a binary the warm-up did not compile"
             for name, _, key in launches
-            if (name, key) not in warm
+            if (name, repr(key)) not in warm
         }
     )
