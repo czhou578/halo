@@ -105,17 +105,18 @@ def _run(module, hidden, position_ids, knob: str) -> tuple[torch.Tensor, ...]:
 
 
 def _reference(module, hidden, position_ids) -> tuple[torch.Tensor, ...]:
-    """:func:`_run`'s three tensors in fp64, through the upstream module on fp64 weights and inputs."""
-    module = copy.deepcopy(module).double()
-    hidden = hidden.detach().double().requires_grad_()
+    """:func:`_run`'s three tensors in fp64, through the upstream module on fp64 weights and inputs, on the CPU: the
+    short convolution's CUDA kernel takes no fp64 weight."""
+    module = copy.deepcopy(module).cpu().double()
+    hidden, position_ids = hidden.detach().cpu().double().requires_grad_(), position_ids.cpu()
     if isinstance(module, loop_modeling.Inkling2LoopQueryProjection):
         out = module(hidden, position_ids)
     elif isinstance(module, loop_modeling.Inkling2LoopKeyValueProjection):
         out = module(hidden)
     else:
         out = module.norm(module.linear(hidden).view(*hidden.shape[:-1], module.num_heads, -1), position_ids)
-    (out * _probe(out.shape)).sum().backward()
-    return out.detach(), hidden.grad, module.linear.weight.grad
+    (out * _probe(out.shape).cpu()).sum().backward()
+    return tuple(t.to(DEV) for t in (out.detach(), hidden.grad, module.linear.weight.grad))
 
 
 def check_matches_upstream(module, dtype: torch.dtype) -> None:
@@ -170,8 +171,7 @@ def check_layouts(module, dtype: torch.dtype) -> None:
             for heads_major in (False, True):
                 out = _head_norm(module.norm, states, shared, heads_major=heads_major)
                 expected = module.norm(states, shared)
-                mismatch = (out != expected).float().mean().item()
-                assert mismatch < 1e-3, f"heads_major={heads_major}: {mismatch:.3%} of the values differ"
+                torch.testing.assert_close(out, expected, msg=lambda m, h=heads_major: f"heads_major={h}: {m}")
     finally:
         os.environ.pop(KNOB)
 
