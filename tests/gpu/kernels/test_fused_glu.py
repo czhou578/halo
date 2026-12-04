@@ -19,15 +19,27 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_swiglu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
 
 DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
+GATE_CAP, UP_CAP = 4.0, 25.0  # Inkling-2-Mini's mlp_gate_softcap and mlp_up_softcap.
 # Device memory the int64-offset case needs to hold its >2**31-element tensors.
 LARGE_NUMEL_MIN_GIB = 110
-STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
+
+
+def _softcapped_eager(gate_cap: float, up_cap: float) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    return lambda gate, up: softcapped_swiglu_mul_eager(gate, up, gate_cap, up_cap)
+
+
+STANDARD_PAIRS = (
+    (GluCombine.silu(), silu_mul_eager),
+    (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+    (GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP), _softcapped_eager(GATE_CAP, UP_CAP)),
+)
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
 
 
@@ -99,6 +111,21 @@ def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dty
         separate_out.backward(grad)
         assert torch.equal(packed_out, separate_out)
         assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+
+
+def test_softcapped_swiglu_saturates_and_reads_each_cap():
+    """Inputs far past both caps reach the saturated tails, where a dropped cap or a swapped pair is O(1) off. Three
+    cap pairs share one binary in one process, so a cap compiled in as a constant shows too."""
+    for gate_cap, up_cap in ((GATE_CAP, UP_CAP), (UP_CAP, GATE_CAP), (1.5, 9.0)):
+        generator = torch.Generator(device="cuda").manual_seed(17)
+        base_gate = torch.randn(257, DIM, generator=generator, device="cuda") * 40
+        base_up = torch.randn(257, DIM, generator=generator, device="cuda") * 40
+        fused_gate, fused_up = base_gate.clone().requires_grad_(True), base_up.clone().requires_grad_(True)
+        eager_gate, eager_up = base_gate.clone().requires_grad_(True), base_up.clone().requires_grad_(True)
+        fused = _fwd_bwd(GluCombine.softcapped_swiglu(gate_cap, up_cap), fused_gate, fused_up)
+        eager = _fwd_bwd(_softcapped_eager(gate_cap, up_cap), eager_gate, eager_up)
+        rels = [max_abs_rel_err(got, want) for got, want in zip(fused, eager, strict=True)]
+        assert all(rel < 1e-4 for rel in rels), f"caps=({gate_cap}, {up_cap}) rel fwd/dgate/dup={rels}"
 
 
 def test_packed_glu_keeps_leading_dims():
@@ -236,6 +263,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_swiglu(GATE_CAP, UP_CAP): softcapped_swiglu_mul_eager(gate, up, GATE_CAP, UP_CAP),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +271,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_swiglu",
     }
 
     def no_kernel(*_args):
@@ -316,6 +345,9 @@ def run(ctx) -> dict:
                     f"packed_clamped_glu_is_bit_identical_to_the_separate_halves[{combine.name}-{dtype}-{width}]",
                     lambda: test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width),
                 )
+    record_check(
+        checks, "softcapped_swiglu_saturates_and_reads_each_cap", test_softcapped_swiglu_saturates_and_reads_each_cap
+    )
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
     record_check(checks, "gptoss_bf16_matches_eager", test_gptoss_bf16_matches_eager)
