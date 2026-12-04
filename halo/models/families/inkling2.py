@@ -1,10 +1,11 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, and the block and message attention residuals on one fused kernel."""
 
 from __future__ import annotations
 
 import functools
+import logging
 import math
 
 import torch
@@ -13,11 +14,21 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.attention_residual import (
+    attention_residual,
+    uses_attention_residual_kernel,
+    warm_attention_residual_kernels,
+)
+from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -31,6 +42,12 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# The state dtypes the residual kernel is warmed for, finished blocks and partial block alike.
+_RESIDUAL_KERNEL_DTYPES = (torch.bfloat16, torch.float32)
+# The reason of a call with the knob off, off CUDA or empty: expected, so never logged.
+_EXPECTED_RESIDUAL_FALLBACK = "the knob off, off CUDA or empty"
+
+_warned_residual_fallbacks: set[str] = set()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -45,18 +62,44 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
-def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
+def _residual_fallback(
+    block_states: torch.Tensor, partial_block_states: torch.Tensor, queries: torch.Tensor
+) -> str | None:
+    """Why this call runs the eager residual, or None for the kernel."""
+    if not uses_attention_residual_kernel() or not partial_block_states.is_cuda or partial_block_states.numel() == 0:
+        return _EXPECTED_RESIDUAL_FALLBACK
+    if queries.requires_grad:
+        return "trainable queries, whose gradient the kernel does not compute"
+    dtypes = (block_states.dtype, partial_block_states.dtype)
+    if any(dtype not in _RESIDUAL_KERNEL_DTYPES for dtype in dtypes):
+        return f"block states in {dtypes[0]} and a partial block in {dtypes[1]} (bf16 or fp32 each)"
+    return None
+
+
+def _attention_residual(module, block_states, partial_block_states, queries):
+    """``[..., queries, hidden]`` in fp32: ``queries`` attend over the RMS-normed block states and partial block,
+    on :func:`attention_residual` where it runs, else as two matmuls and a softmax over the blocks. Under SDPA the
+    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times the
+    matmuls' peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention, the same two
     matmuls."""
+    reason = _residual_fallback(block_states, partial_block_states, queries)
+    if reason is None:
+        return attention_residual(block_states, partial_block_states, queries, module.norm.eps)
+    if reason != _EXPECTED_RESIDUAL_FALLBACK and is_global_main_process():
+        warn_once(
+            logger, _warned_residual_fallbacks, reason, "Inkling 2's attention residuals run eagerly on %s.", reason
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query.float().view(-1, hidden_size)
+    stacked_states = module.norm(stacked_states)
     # [..., blocks, queries], normalized over the blocks
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+    weights = (stacked_states @ queries.T * stacked_states.shape[-1] ** -0.5).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ stacked_states
+
+
+def _block_attention_residual_forward(self, block_states, partial_block_states):
+    """Each position's queries attend over its block states (:func:`_attention_residual`)."""
+    queries = self.query.float().view(-1, partial_block_states.shape[-1])
+    return _attention_residual(self, block_states, partial_block_states, queries).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -81,13 +124,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
-    # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    return _attention_residual(self, block_states, partial_block_states, self.query[loop_layer_idx].float())
 
 
 def _relative_distance_forward(upstream):
@@ -325,8 +362,38 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def attention_residual_layouts(model: nn.Module) -> set[tuple[int, int, float]]:
+    """``(hidden size, query count, norm eps)`` of each block and message attention residual of ``model``."""
+    block_residuals = (
+        inkling2_modeling.Inkling2BlockAttentionResidual,
+        inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    )
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, block_residuals):
+            hidden = module.query.shape[-1]
+            layouts.add((hidden, module.query.numel() // hidden, module.norm.eps))
+        elif isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
+            layouts.add((module.query.shape[-1], module.query.shape[-2], module.norm.eps))
+    return layouts
+
+
+def warm_inkling2_attention_residuals(model: nn.Module) -> None:
+    """Compile the residual kernel's forward and backward for each layout of ``model`` on the current CUDA device, over
+    bf16 or fp32 block states and partial block, so no step compiles one. Rank-local; a no-op with the knob off or no
+    CUDA."""
+    if not uses_attention_residual_kernel() or not torch.cuda.is_available():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    for hidden, n_queries, eps in sorted(attention_residual_layouts(model)):
+        for block_dtype in _RESIDUAL_KERNEL_DTYPES:
+            for partial_dtype in _RESIDUAL_KERNEL_DTYPES:
+                warm_attention_residual_kernels(device, hidden, n_queries, block_dtype, partial_dtype, eps)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(warm_inkling2_attention_residuals)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
