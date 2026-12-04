@@ -66,14 +66,66 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype)).float()
 
 
+# Set by the looped decoder layer's forward on its q, k and v message gates for one layer call. A sliding looped layer
+# hands the three one hidden state, so the first gate's norm of it serves the other two; a full looped layer hands each
+# its own, and each takes its own norm.
+_SHARED_HIDDEN_NORM_ATTR = "_inkling2_shared_hidden_norm"
+_QKV_MESSAGE_GATES = ("q_message_gate", "k_message_gate", "v_message_gate")
+
+
+def _plain_linear(linear: nn.Module) -> bool:
+    """A bias-free ``nn.Linear`` that nothing wraps: no FSDP2 or PEFT subclass, no hooks, a plain weight tensor. Its
+    weight can join another's in one matmul without skipping anything its own call would run."""
+    return (
+        type(linear) is nn.Linear
+        and linear.bias is None
+        and not linear._forward_hooks
+        and not linear._forward_pre_hooks
+        and type(linear.weight) in (nn.Parameter, torch.Tensor)
+    )
+
+
+def _gate_hidden_norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``self.norm`` of the fp32 hidden state, or the norm another gate of the same layer call already took of it. The
+    shared norm is dropped once the last gate sharing it has read it, so it lives no longer than one gate's would."""
+    shared = getattr(self, _SHARED_HIDDEN_NORM_ATTR, None)
+    if shared is None:
+        return self.norm(hidden_states.float())
+    eps = getattr(self.norm, "eps", None)
+    if shared.get("input") is hidden_states and shared.get("eps") == eps and "normed" in shared:
+        normed = shared["normed"]
+    else:
+        normed = self.norm(hidden_states.float())
+        shared.update(input=hidden_states, eps=eps, normed=normed)
+    shared["left"] -= 1
+    if shared["left"] <= 0:
+        shared.pop("input", None)
+        shared.pop("normed", None)
+    return normed
+
+
+def _gate_activations(self, gate_hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``tanh`` of the forget and message projections. The two read the same input, so where both are plain linears
+    at one dtype they run as one matmul and one ``tanh``; otherwise each runs through its own call."""
+    forget, message = self.forget_gate_proj, self.message_gate_proj
+    if _plain_linear(forget) and _plain_linear(message) and forget.weight.dtype == message.weight.dtype:
+        weight = torch.cat([forget.weight, message.weight])
+        both = F.linear(gate_hidden_states.to(weight.dtype), weight).float().tanh()
+        return both.split([forget.out_features, message.out_features], dim=-1)
+    return (
+        torch.tanh(_gate_projection(forget, gate_hidden_states)),
+        torch.tanh(_gate_projection(message, gate_hidden_states)),
+    )
+
+
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    normed_hidden = _gate_hidden_norm(self, hidden_states)
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    gate_hidden_states = torch.cat([normed_hidden, self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    forget_gate, message_gate = _gate_activations(self, gate_hidden_states)
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
@@ -147,11 +199,19 @@ def _decoder_layer_forward(upstream):
         )
         for convolution in convolutions:
             convolution.document_positions = positions
+        # A looped layer's q, k and v gates share one norm of the hidden state, for this call only.
+        gates = [gate for name in _QKV_MESSAGE_GATES if (gate := getattr(self, name, None)) is not None]
+        shared_norm = {"left": len(gates)}
+        for gate in gates:
+            setattr(gate, _SHARED_HIDDEN_NORM_ATTR, shared_norm)
         try:
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
+            for gate in gates:
+                setattr(gate, _SHARED_HIDDEN_NORM_ATTR, None)
+            shared_norm.clear()
 
     return forward
 
