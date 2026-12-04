@@ -225,7 +225,7 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
 - `_fused_glu_mul`: the single seam for the GLU combine. `_resolve_activation` latches it from the resolved activation.
 
-    A family with a clamped SwiGLU (DeepSeek-V4 and GLM-5 Next clamp before the activation, Step-3.7 after it) rebinds it in `_adopt_expert_compute` to `resolve_clamped_glu_mul` (`halo/kernels/fused_glu.py`): the fused kernel for a SiLU gate, the same clamps eagerly for any other.
+    A family with a clamped SwiGLU (DeepSeek-V4 and GLM-5 Next clamp before the activation, Step-3.7 after it) rebinds it in `_adopt_expert_compute` to `resolve_clamped_glu_mul` (`halo/kernels/fused_glu.py`): the fused kernel for a SiLU gate, the same clamps eagerly for any other. Inkling 2 rebinds it to `resolve_softcapped_swiglu_mul`, which returns the fused softcapped SwiGLU when the module probes as exactly that, and the module's bound `forward` otherwise.
 
     Latch it rather than overriding `_glu_combine`. The construction summary names the latched callable, so an override makes the reported combine and the running one two declarations that can disagree, and the fused `[gate | up]` path runs a latch's packed form without calling `_glu_combine` at all.
 
