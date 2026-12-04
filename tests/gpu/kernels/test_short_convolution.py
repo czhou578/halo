@@ -22,6 +22,7 @@ from tests.common.short_convolution_reference import (
     padding_mask,
     reference_dynamic_short_convolution,
     reference_short_convolution,
+    run_kernel,
 )
 
 DEV = "cuda"
@@ -141,24 +142,40 @@ def check_matches_eager(module, case: Case) -> None:
     _weight(module).requires_grad_(True)
 
 
+def _kernel_output_and_input_grad(module, x, dynamic, positions, cotangent) -> tuple[torch.Tensor, torch.Tensor]:
+    x = x.detach().requires_grad_()
+    if _is_dynamic(module):
+        weight = module.static_weight.detach()
+        out = run_kernel(x, weight, dynamic, module.num_heads, None, positions)
+    else:
+        out = run_kernel(x, module.conv1d.weight.detach().squeeze(1), None, None, None, positions)
+    (grad,) = torch.autograd.grad((out.float() * cotangent).sum(), x)
+    return out.detach(), grad
+
+
 def check_documents_stay_apart(module) -> None:
-    """On a packed row, each document's output and input gradient are that document's run alone."""
-    _weight(module).requires_grad_(False)
+    """On a packed row, each document's output and input gradient are bit for bit that document's run alone: every
+    tap that would cross a document start adds an exact zero, as a row start's does."""
     documents = (5, 700, 323)
-    case = Case("packed", 1, sum(documents), False, documents, False)
-    x, dynamic_input, _, positions = _inputs(module, case)
-    packed = _run(module, x, dynamic_input, None, positions, "1")
+    seq_len = sum(documents)
+    x, _, _, positions = _inputs(module, Case("packed", 1, seq_len, False, documents, False))
+    generator = torch.Generator(device=DEV).manual_seed(3)
+    dynamic = (
+        torch.randn(1, seq_len, module.num_heads * 4, device=DEV, generator=generator).to(torch.bfloat16)
+        if _is_dynamic(module)
+        else None
+    )
+    cotangent = _probe(x.shape)
+    packed = _kernel_output_and_input_grad(module, x, dynamic, positions, cotangent)
     start = 0
     for length in documents:
         piece = slice(start, start + length)
-        alone_x = x[:, piece].detach().requires_grad_()
-        alone_dynamic = dynamic_input[:, piece].detach().requires_grad_()
-        alone = _run(module, alone_x, alone_dynamic, None, None, "1")
-        packed_output = packed["output"][:, piece]
-        assert torch.equal(packed_output, alone["output"]), f"document at {start}: outputs differ"
-        assert torch.equal(packed["input grad"][:, piece], alone["input grad"]), f"document at {start}: grads differ"
+        alone = _kernel_output_and_input_grad(
+            module, x[:, piece], None if dynamic is None else dynamic[:, piece], None, cotangent[:, piece]
+        )
+        assert torch.equal(packed[0][:, piece], alone[0]), f"document at {start}: outputs differ"
+        assert torch.equal(packed[1][:, piece], alone[1]), f"document at {start}: input gradients differ"
         start += length
-    _weight(module).requires_grad_(True)
 
 
 def _compiled_binaries() -> list[int]:
