@@ -600,6 +600,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_attention_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_head_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_moe_permute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_hyper_connection_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "deepseek_v4", "glm5"), timeout=900
@@ -3144,6 +3145,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_gemma4_attention.py",
     "profiling/benchmark_grouped_mm.py",
     "profiling/benchmark_head_logprobs.py",
+    "profiling/benchmark_head_norm.py",
     "profiling/benchmark_hyper_connection.py",
     "profiling/benchmark_loss_head.py",
     "profiling/benchmark_lowp_kernels.py",
