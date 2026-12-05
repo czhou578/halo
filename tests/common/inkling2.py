@@ -42,6 +42,24 @@ TINY_INKLING2_TEXT = {
     "n_layers_per_attn_res_block": 3,
     "eos_token_id": 2,
 }
+# Inkling-2-Mini's attention, as its release config sets it.
+INKLING2_MINI_ATTENTION = {
+    "hidden_size": 2304,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "swa_num_attention_heads": 24,
+    "swa_num_key_value_heads": 8,
+    "swa_head_dim": 128,
+    "d_rel": 16,
+    "rel_extent": 1024,
+    "sliding_window_size": 1024,
+    "qk_l2_clip_threshold": 22.627416997969522,
+    "rel_l2_clip_threshold": 8.0,
+    "log_scaling_alpha": 0.1,
+    "log_scaling_n_floor": 8192,
+    "rms_norm_eps": 1e-6,
+}
 TINY_INKLING2_VISION = {
     "hidden_size": 32,
     "num_hidden_layers": 1,
