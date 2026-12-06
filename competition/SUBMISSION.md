@@ -27,8 +27,8 @@ all 11 points.
 
 2,971.9 tokens/s/GPU on the base and 4,479.9 with the change, the geometric mean over the row's points: a gain of
 1.5074. One B300, Inkling-2-Mini, LoRA SFT, 25 steps, seed 42, 3 repeats per side, kit unmodified. A second full row
-of the same commit gave 1.560; the batch-1 points at 1k, 2k and 4k are bound by the host CPU and differ with the
-machine.
+of the same commit gave 1.560: the batch-1 points from 1k to 8k depend on the host CPU and differ with the machine,
+and the other points agree within 0.6%.
 
 | Point | Base | With the change |
 |---|---|---|
@@ -47,10 +47,10 @@ machine.
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 8192x1
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 16384x1
 ```
 
-One GPU, measured on a B300, about 2 minutes.
+One GPU, measured on a B300, about 3 minutes.
 
 ## What it builds on
 

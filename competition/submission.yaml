@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 8192x1"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 16384x1"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B300"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 2     # how long the command takes on that hardware
+  minutes: 3     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -219,7 +219,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/runs/v2-row-267d456a/result.json", "competition/runs/v2-row-267d456a-run1/result.json", "competition/runs/s1-ab-2e483ae6/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-fable-5-2"}, {name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The result block is the second of two full rows of commit 267d456a, each on one Modal B300 with an unmodified kit. The first row gave a gain of 1.560 and this one 1.507; both result.json files are in artifacts. The seven points at 8k and longer and every largest-batch point agree within 0.6% between the rows. The batch-1 points at 1k, 2k and 4k are bound by the host CPU and differ with the machine Modal assigned. The commits after 267d456a on this branch change docs, run records and this manifest."           # free form: anything else the judges should know
+notes: "The result block is the second of two full rows of commit 267d456a, each on one Modal B300 with an unmodified kit. The first row gave a gain of 1.560 and this one 1.507; both result.json files are in artifacts. Both rows ran the same code. They agree within 0.6% at every largest-batch point and at batch 1 of 16k and 32k, where the GPU sets the pace. The batch-1 points from 1k to 8k depend on the host CPU and differ with the machine Modal assigned. The commits after 267d456a on this branch change docs, run records and this manifest."           # free form: anything else the judges should know
 limitations: "Measured on one B300 with LoRA on Inkling-2-Mini only: no other GPU type, no multi-GPU run and no full fine-tune was measured. At 1k tokens and batch 1 the step is bound by the CPU, and one of the two rows counts that point as within noise. A full fine-tune trains the residual queries, so its attention residuals run the eager path. The kernels take bf16 or fp32 inputs on CUDA; another dtype, a CPU run and a KV cache run the stock modules. On one GPU the attention graphs compile in the first steps of a run. The batched attention call and the shared gate norm have no environment switch; each of the four Triton kernels has one."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
