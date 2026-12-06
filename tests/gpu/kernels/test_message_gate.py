@@ -1,11 +1,8 @@
 #!/usr/bin/env python
-"""Inkling-2-Mini's message-gate kernels against the eager gate they replace, at Mini's width: the hidden state as a
-strided slice and the message as one of a stack of four, each in bf16 or fp32, with ``down_proj`` and the gate
-projections in bf16 or fp32; outputs and the gradients of both inputs and of all three weights sit as close to an
-fp64 reference as the eager gate's, also at the reference row's largest shapes. A wrapped projection keeps the eager
-``tanh`` and combine, the tiny Inkling-2-Mini (whose sliding layers share a hidden norm across gates) trains alike
-either way, the peak stays at or below the eager gate's, the knob off runs eager, and a load-time warm-up leaves no
-step a kernel to compile."""
+"""Inkling-2-Mini's message-gate kernels against the eager gate, at Mini's width over strided bf16 and fp32 inputs:
+output and every input and weight gradient as close to an fp64 reference as eager, also at the row's largest shapes.
+A wrapped projection keeps the eager ``tanh``, the tiny Inkling-2-Mini trains alike with the kernels on, the peak
+stays at or below eager's, the knob off runs eager, and the load-time warm-up leaves nothing to compile."""
 
 import os
 from types import SimpleNamespace
@@ -159,9 +156,18 @@ def check_the_tiny_model_trains_alike() -> None:
     for knob in ("0", "1"):
         os.environ[KNOB] = knob
         try:
-            model.zero_grad(set_to_none=True)
-            logits = model(input_ids=input_ids, use_cache=False).logits
-            logits.float().square().mean().backward()
+            with (
+                patch.object(message_gate._GateInput, "apply", wraps=message_gate._GateInput.apply) as fused_input,
+                patch.object(message_gate._GateOutput, "apply", wraps=message_gate._GateOutput.apply) as fused_output,
+            ):
+                model.zero_grad(set_to_none=True)
+                logits = model(input_ids=input_ids, use_cache=False).logits
+                logits.float().square().mean().backward()
+            calls = (fused_input.call_count, fused_output.call_count)
+            if knob == "1":
+                assert all(calls), f"the kernels did not run in the tiny model: {calls} calls"
+            else:
+                assert not any(calls), f"a kernel ran with the knob off: {calls} calls"
             grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
             results[knob] = logits.detach(), grads
         finally:
@@ -185,6 +191,8 @@ def check_peak_memory_at_or_below_eager() -> None:
     hidden_leaf, hidden, message_leaf, message = _inputs(BF16, FP32, 1, 8192)
     peaks = {}
     for knob in ("0", "1"):
+        # The previous run's input gradients are freed first, so they count in neither base nor peak.
+        hidden_leaf.grad = message_leaf.grad = None
         torch.cuda.synchronize()
         base = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()

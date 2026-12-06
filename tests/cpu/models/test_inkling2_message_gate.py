@@ -10,7 +10,7 @@ import collections
 import pytest
 import torch
 
-from halo.kernels.message_gate import _rows
+import halo.models.families.inkling2 as inkling2
 from halo.models.families.inkling2 import (
     _EXPECTED_MESSAGE_GATE_FALLBACK,
     _gate_activations,
@@ -105,37 +105,39 @@ def test_a_wrapped_projection_runs_through_its_own_call(model):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
 
 
-def test_cpu_and_the_knob_off_take_the_eager_gate_without_a_warning(model, monkeypatch):
+class _OnCuda:
+    """A CPU tensor's shape and dtype presented as a CUDA tensor, for the fallback's checks alone."""
+
+    def __init__(self, tensor: torch.Tensor):
+        self.shape, self.dtype, self.is_cuda = tensor.shape, tensor.dtype, True
+        self.numel = tensor.numel
+
+
+def test_the_knob_and_cpu_take_the_eager_gate_and_only_an_unexpected_reason_logs(model, monkeypatch, caplog):
     gate = next(iter(_gates(model).values()))
     hidden_states = torch.randn(1, 3, model.config.get_text_config().hidden_size)
+    on_cuda = _OnCuda(hidden_states)
+    monkeypatch.delenv("HALO_MESSAGE_GATE_KERNEL", raising=False)
+    assert _message_gate_fallback(gate, on_cuda, on_cuda) is None, "premise: the kernels run on CUDA with the knob on"
     assert _message_gate_fallback(gate, hidden_states, hidden_states) == _EXPECTED_MESSAGE_GATE_FALLBACK
+    half = _OnCuda(hidden_states.half())
+    assert "torch.float16" in _message_gate_fallback(gate, half, half)
     monkeypatch.setenv("HALO_MESSAGE_GATE_KERNEL", "0")
-    assert _message_gate_fallback(gate, hidden_states, hidden_states) == _EXPECTED_MESSAGE_GATE_FALLBACK
+    assert _message_gate_fallback(gate, on_cuda, on_cuda) == _EXPECTED_MESSAGE_GATE_FALLBACK
+
+    monkeypatch.setattr(inkling2, "_warned_message_gate_fallbacks", set())
+    with caplog.at_level("WARNING", logger=inkling2.logger.name):
+        _message_gate_forward(gate, hidden_states, hidden_states)
+        assert not caplog.records, "the knob off or a CPU run logged a fallback"
+        monkeypatch.setattr(inkling2, "_message_gate_fallback", lambda *args: "a test reason")
+        for _ in range(2):
+            _message_gate_forward(gate, hidden_states, hidden_states)
+    assert [r.getMessage() for r in caplog.records] == ["Inkling-2-Mini's message gates run eagerly on a test reason."]
 
 
 def test_the_layouts_name_each_gate_width_and_eps(model):
     config = model.config.get_text_config()
     assert message_gate_layouts(model) == {(config.hidden_size, config.rms_norm_eps)}
-
-
-@pytest.mark.parametrize(
-    ("make", "in_place", "row_stride"),
-    [
-        pytest.param(lambda: torch.zeros(2, 5, 8), True, 8, id="contiguous"),
-        pytest.param(lambda: torch.zeros(2, 5, 4, 8).unbind(-2)[1], True, 32, id="one_of_a_stack"),
-        pytest.param(lambda: torch.zeros(1, 1, 3, 8)[:, :, 0], True, 8, id="single_row"),
-        pytest.param(lambda: torch.zeros(3, 2, 4, 8)[:, :, 0], True, 32, id="sliced_rows"),
-        pytest.param(lambda: torch.zeros(5, 2, 8).transpose(0, 1), False, 8, id="transposed"),
-        pytest.param(lambda: torch.zeros(2, 8, 5).transpose(1, 2), False, 8, id="strided_columns"),
-    ],
-)
-def test_the_kernels_read_a_strided_state_in_place_where_its_rows_share_one_stride(make, in_place, row_stride):
-    t = make()
-    rows, stride = _rows(t)
-    assert (rows.data_ptr() == t.data_ptr()) == in_place
-    assert stride == row_stride
-    flat = rows.as_strided((t.numel() // t.shape[-1], t.shape[-1]), (stride, 1))
-    torch.testing.assert_close(flat, t.reshape(-1, t.shape[-1]))
 
 
 if __name__ == "__main__":

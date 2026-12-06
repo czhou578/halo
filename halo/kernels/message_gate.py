@@ -198,14 +198,16 @@ class _GateInput(torch.autograd.Function):
             hidden_states, message, out, n_rows, width, stride_hidden, stride_message, eps, **tile
         )
         ctx.save_for_backward(hidden_states, message)
-        ctx.strides, ctx.eps = (stride_hidden, stride_message), eps
+        ctx.eps = eps
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        hidden_states, message = ctx.saved_tensors
-        (stride_hidden, stride_message), width = ctx.strides, hidden_states.shape[-1]
+        # The strides are read off the saved tensors: a saved-tensor hook may hand back contiguous copies.
+        hidden_states, stride_hidden = _rows(ctx.saved_tensors[0])
+        message, stride_message = _rows(ctx.saved_tensors[1])
+        width = hidden_states.shape[-1]
         n_rows = hidden_states.numel() // width
         grad_hidden = torch.empty(hidden_states.shape, device=hidden_states.device, dtype=hidden_states.dtype)
         grad_message = torch.empty(message.shape, device=message.device, dtype=message.dtype)
@@ -240,14 +242,15 @@ class _GateOutput(torch.autograd.Function):
             preact, hidden_states, message, out, n_rows, width, stride_hidden, stride_message, **tile
         )
         ctx.save_for_backward(preact, hidden_states, message)
-        ctx.strides = stride_hidden, stride_message
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out):
-        preact, hidden_states, message = ctx.saved_tensors
-        (stride_hidden, stride_message), width = ctx.strides, hidden_states.shape[-1]
+        preact = ctx.saved_tensors[0].contiguous()
+        hidden_states, stride_hidden = _rows(ctx.saved_tensors[1])
+        message, stride_message = _rows(ctx.saved_tensors[2])
+        width = hidden_states.shape[-1]
         n_rows = hidden_states.numel() // width
         grad_preact = torch.empty_like(preact)
         grad_hidden = torch.empty(hidden_states.shape, device=hidden_states.device, dtype=hidden_states.dtype)
@@ -270,7 +273,8 @@ class _GateOutput(torch.autograd.Function):
         return grad_preact, grad_hidden, grad_message
 
 
-def _check(hidden_states: torch.Tensor, message: torch.Tensor) -> None:
+def _validate_inputs(hidden_states: torch.Tensor, message: torch.Tensor) -> None:
+    """Raise unless the hidden state and the message share one non-empty shape."""
     if hidden_states.shape != message.shape:
         raise ValueError(f"hidden states {tuple(hidden_states.shape)} and message {tuple(message.shape)} differ.")
     if hidden_states.numel() == 0:
@@ -282,14 +286,14 @@ def message_gate_input(
 ) -> torch.Tensor:
     """``[..., 2 * hidden]`` at ``out_dtype``: ``cat([rms(hidden_states), rms(message)])``, each normed in fp32 as
     ``x * rsqrt(mean(x ** 2) + eps)``. Gradients reach both inputs at their own dtypes. CUDA only."""
-    _check(hidden_states, message)
+    _validate_inputs(hidden_states, message)
     return _GateInput.apply(hidden_states, message, float(eps), out_dtype)
 
 
 def message_gate_output(preact: torch.Tensor, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """``(1 - tanh(f)) * hidden_states + tanh(g) * message`` in fp32, where ``preact`` is ``[..., 2 * hidden]``,
     ``f`` its first half and ``g`` its second. Gradients reach all three inputs at their own dtypes. CUDA only."""
-    _check(hidden_states, message)
+    _validate_inputs(hidden_states, message)
     if preact.shape != (*hidden_states.shape[:-1], 2 * hidden_states.shape[-1]):
         raise ValueError(f"pre-activations {tuple(preact.shape)} are not [..., 2 * {hidden_states.shape[-1]}].")
     return _GateOutput.apply(preact, hidden_states, message)

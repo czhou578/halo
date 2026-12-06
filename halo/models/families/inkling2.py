@@ -245,6 +245,15 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         if weight is not None and weight.dtype in _MESSAGE_GATE_KERNEL_DTYPES:
             preact = F.linear(gate_hidden_states.to(weight.dtype), weight)
             return message_gate_output(preact, hidden_states, message)
+        if weight is not None and is_global_main_process():
+            reason = f"gate projections in {weight.dtype} (bf16 or fp32)"
+            warn_once(
+                logger,
+                _warned_message_gate_fallbacks,
+                reason,
+                "Inkling-2-Mini's message gates run tanh and the combine eagerly on %s.",
+                reason,
+            )
         forget_gate, message_gate = _gate_activations(self, gate_hidden_states.float())
         return (1 - forget_gate) * hidden_states.float() + message_gate * message.float()
     if reason != _EXPECTED_MESSAGE_GATE_FALLBACK and is_global_main_process():
