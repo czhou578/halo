@@ -32,19 +32,22 @@ each measured point. The loss matches the base within the kit's checks at all 11
 points from 1k to 8k depend on the host CPU, and this row ran on a fast host; on a slow host we expect a gain near
 1.69. The other seven points agree within 0.6% between hosts.
 
-| Point | Base | With the change |
-|---|---|---|
-| seq 1k, batch 1 | 2354.8 | 2811.6 |
-| seq 1k, largest batch that fits (32) | 3361.3 | 8990.5 |
-| seq 2k, batch 1 | 3490.8 | 5129.8 |
-| seq 2k, largest batch that fits (16) | 3802.3 | 8540.7 |
-| seq 4k, batch 1 | 3896.0 | 6724.7 |
-| seq 4k, largest batch that fits (12) | 3875.2 | 7989.8 |
-| seq 8k, batch 1 | 3920.5 | 6795.8 |
-| seq 8k, largest batch that fits (6) | 3900.0 | 7282.0 |
-| seq 16k, batch 1 | 3690.0 | 6098.5 |
-| seq 16k, largest batch that fits (3) | 3677.3 | 6261.7 |
-| seq 32k, batch 1, also the largest batch that fits | 3219.6 | 4905.2 |
+| Point | Tokens/s/GPU, base | Tokens/s/GPU, with the change | Peak GiB, base | Peak GiB, with the change |
+|---|---|---|---|---|
+| seq 1k, batch 1 | 2354.8 | 2811.6 | 53.6 | 52.7 |
+| seq 1k, largest batch that fits (32) | 3361.3 | 8990.5 | 189.0 | 159.6 |
+| seq 2k, batch 1 | 3490.8 | 5129.8 | 58.0 | 56.1 |
+| seq 2k, largest batch that fits (16) | 3802.3 | 8540.7 | 189.0 | 159.6 |
+| seq 4k, batch 1 | 3896.0 | 6724.7 | 66.7 | 63.0 |
+| seq 4k, largest batch that fits (12) | 3875.2 | 7989.8 | 258.9 | 214.8 |
+| seq 8k, batch 1 | 3920.5 | 6795.8 | 84.2 | 76.8 |
+| seq 8k, largest batch that fits (6) | 3900.0 | 7282.0 | 258.9 | 214.8 |
+| seq 16k, batch 1 | 3690.0 | 6098.5 | 119.1 | 104.4 |
+| seq 16k, largest batch that fits (3) | 3677.3 | 6261.7 | 258.9 | 214.8 |
+| seq 32k, batch 1, also the largest batch that fits | 3219.6 | 4905.2 | 189.0 | 159.6 |
+
+Peak is the peak memory allocated on the GPU at each point, as the kit records it. The change uses less memory than
+the base at each point.
 
 ## How to reproduce
 
