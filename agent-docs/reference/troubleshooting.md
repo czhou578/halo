@@ -362,6 +362,7 @@ Halo's fused kernels, the MoE ones, the hyper-connection ones and the flex-slidi
 - **Fused GLU** (`halo/kernels/fused_glu.py`, every expert and dense-MLP combine, grouped and loop paths alike): `HALO_FUSED_GLU=0` runs each combine through its eager form on CUDA too, and the EP layers' construction lines read `glu_combine=eager`. On CPU tensors, and for an activation the kernels do not compute exactly, the eager form runs anyway.
 - **Head-norm kernel** (`halo/kernels/head_norm.py`, Inkling 2 and Inkling-2-Mini): `HALO_HEAD_NORM_KERNEL=0` runs upstream's clip and norm modules.
 - **Short-convolution kernel** (`halo/kernels/short_convolution.py`, Inkling 2 and Inkling-2-Mini): `HALO_SHORT_CONVOLUTION_KERNEL=0` runs the eager convolutions.
+- **Message-gate kernels** (`halo/kernels/message_gate.py`, Inkling-2-Mini): `HALO_MESSAGE_GATE_KERNEL=0` runs the eager gates.
 - **Hyper-connection kernels** (`halo/kernels/hyper_connection.py`, GLM-5 Next and DeepSeek-V4): `HALO_HC_KERNELS=0` runs upstream's forwards unpatched.
 - **Attention-residual kernel** (`halo/kernels/attention_residual.py`, Inkling 2 and Inkling-2-Mini): `HALO_ATTENTION_RESIDUAL_KERNEL=0` runs the matmuls.
 - **Gated-residual kernels** (`halo/kernels/gated_residual.py`, Qwen3.8-Flash-Next): `HALO_GATED_RESIDUAL_KERNELS=0` runs upstream's forward.

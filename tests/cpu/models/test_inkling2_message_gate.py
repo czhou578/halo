@@ -10,7 +10,15 @@ import collections
 import pytest
 import torch
 
-from halo.models.families.inkling2 import _gate_activations, _message_gate_forward, apply_inkling2_patches
+from halo.kernels.message_gate import _rows
+from halo.models.families.inkling2 import (
+    _EXPECTED_MESSAGE_GATE_FALLBACK,
+    _gate_activations,
+    _message_gate_fallback,
+    _message_gate_forward,
+    apply_inkling2_patches,
+    message_gate_layouts,
+)
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -95,6 +103,39 @@ def test_a_wrapped_projection_runs_through_its_own_call(model):
     assert calls == [1], "a hooked projection keeps its own call"
     for a, b in zip(fused, separate, strict=True):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
+
+
+def test_cpu_and_the_knob_off_take_the_eager_gate_without_a_warning(model, monkeypatch):
+    gate = next(iter(_gates(model).values()))
+    hidden_states = torch.randn(1, 3, model.config.get_text_config().hidden_size)
+    assert _message_gate_fallback(gate, hidden_states, hidden_states) == _EXPECTED_MESSAGE_GATE_FALLBACK
+    monkeypatch.setenv("HALO_MESSAGE_GATE_KERNEL", "0")
+    assert _message_gate_fallback(gate, hidden_states, hidden_states) == _EXPECTED_MESSAGE_GATE_FALLBACK
+
+
+def test_the_layouts_name_each_gate_width_and_eps(model):
+    config = model.config.get_text_config()
+    assert message_gate_layouts(model) == {(config.hidden_size, config.rms_norm_eps)}
+
+
+@pytest.mark.parametrize(
+    ("make", "in_place", "row_stride"),
+    [
+        pytest.param(lambda: torch.zeros(2, 5, 8), True, 8, id="contiguous"),
+        pytest.param(lambda: torch.zeros(2, 5, 4, 8).unbind(-2)[1], True, 32, id="one_of_a_stack"),
+        pytest.param(lambda: torch.zeros(1, 1, 3, 8)[:, :, 0], True, 8, id="single_row"),
+        pytest.param(lambda: torch.zeros(3, 2, 4, 8)[:, :, 0], True, 32, id="sliced_rows"),
+        pytest.param(lambda: torch.zeros(5, 2, 8).transpose(0, 1), False, 8, id="transposed"),
+        pytest.param(lambda: torch.zeros(2, 8, 5).transpose(1, 2), False, 8, id="strided_columns"),
+    ],
+)
+def test_the_kernels_read_a_strided_state_in_place_where_its_rows_share_one_stride(make, in_place, row_stride):
+    t = make()
+    rows, stride = _rows(t)
+    assert (rows.data_ptr() == t.data_ptr()) == in_place
+    assert stride == row_stride
+    flat = rows.as_strided((t.numel() // t.shape[-1], t.shape[-1]), (stride, 1))
+    torch.testing.assert_close(flat, t.reshape(-1, t.shape[-1]))
 
 
 if __name__ == "__main__":

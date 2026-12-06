@@ -1,11 +1,13 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions on one fused
 kernel whose taps stop at the start of each packed document, the block and message attention residuals on another,
-and the per-head clips and norms of the attention projections on a third."""
+the per-head clips and norms of the attention projections on a third, and Mini's message gates around their matmuls
+on a fourth."""
 
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import math
 
@@ -21,6 +23,12 @@ from halo.kernels.attention_residual import (
     warm_attention_residual_kernels,
 )
 from halo.kernels.head_norm import HeadNorm, uses_head_norm_kernel, warm_head_norm_kernels
+from halo.kernels.message_gate import (
+    message_gate_input,
+    message_gate_output,
+    uses_message_gate_kernel,
+    warm_message_gate_kernels,
+)
 from halo.kernels.short_convolution import (
     dynamic_short_convolution,
     short_convolution,
@@ -85,6 +93,12 @@ _CONVOLUTION_KERNEL_DTYPES = (torch.bfloat16, torch.float32)
 _EXPECTED_CONVOLUTION_FALLBACK = "the knob off, off CUDA, a KV cache or seq_idx"
 
 _warned_convolution_fallbacks: set[str] = set()
+# The hidden state, message and projection dtypes the message-gate kernels are warmed for and run on.
+_MESSAGE_GATE_KERNEL_DTYPES = (torch.bfloat16, torch.float32)
+# The reason of a call with the knob off, off CUDA or empty: expected, so never logged.
+_EXPECTED_MESSAGE_GATE_FALLBACK = "the knob off, off CUDA or empty"
+
+_warned_message_gate_fallbacks: set[str] = set()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -186,8 +200,8 @@ def _gate_activations(self, gate_hidden_states: torch.Tensor) -> tuple[torch.Ten
     """``tanh`` of the forget and message projections. The two read the same input, so where both are plain linears
     at one dtype they run as one matmul and one ``tanh``; otherwise each runs through its own call."""
     forget, message = self.forget_gate_proj, self.message_gate_proj
-    if _is_plain_linear(forget) and _is_plain_linear(message) and forget.weight.dtype == message.weight.dtype:
-        weight = torch.cat([forget.weight, message.weight])
+    weight = _plain_gate_weight(self)
+    if weight is not None:
         both = F.linear(gate_hidden_states.to(weight.dtype), weight).float().tanh()
         return both.split([forget.out_features, message.out_features], dim=-1)
     return (
@@ -196,9 +210,47 @@ def _gate_activations(self, gate_hidden_states: torch.Tensor) -> tuple[torch.Ten
     )
 
 
+def _plain_gate_weight(self) -> torch.Tensor | None:
+    """The forget and message projections' weights as one, where both are plain linears at one dtype, else None."""
+    forget, message = self.forget_gate_proj, self.message_gate_proj
+    if _is_plain_linear(forget) and _is_plain_linear(message) and forget.weight.dtype == message.weight.dtype:
+        return torch.cat([forget.weight, message.weight])
+    return None
+
+
+def _message_gate_fallback(self, hidden_states: torch.Tensor, message: torch.Tensor) -> str | None:
+    """Why this call runs the eager gate, or None for the kernels."""
+    if not uses_message_gate_kernel() or not hidden_states.is_cuda or hidden_states.numel() == 0:
+        return _EXPECTED_MESSAGE_GATE_FALLBACK
+    if not isinstance(self.norm, _RMS_NORMS):
+        return f"a {type(self.norm).__name__} norm, which the kernel does not compute"
+    if hidden_states.shape != message.shape:
+        return "a message whose shape differs from the hidden state's"
+    dtypes = (hidden_states.dtype, message.dtype, self.down_proj.weight.dtype)
+    if any(dtype not in _MESSAGE_GATE_KERNEL_DTYPES for dtype in dtypes):
+        return f"a hidden state in {dtypes[0]}, a message in {dtypes[1]} and down_proj in {dtypes[2]} (bf16 or fp32)"
+    return None
+
+
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the norms run as one kernel and,
+    where both projections are plain linears, ``tanh`` and the combine as another (:mod:`halo.kernels.message_gate`);
+    ``down_proj`` always runs through its own call."""
+    reason = _message_gate_fallback(self, hidden_states, message)
+    if reason is None:
+        gate_input = message_gate_input(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden_states = self.down_proj(gate_input)
+        weight = _plain_gate_weight(self)
+        if weight is not None and weight.dtype in _MESSAGE_GATE_KERNEL_DTYPES:
+            preact = F.linear(gate_hidden_states.to(weight.dtype), weight)
+            return message_gate_output(preact, hidden_states, message)
+        forget_gate, message_gate = _gate_activations(self, gate_hidden_states.float())
+        return (1 - forget_gate) * hidden_states.float() + message_gate * message.float()
+    if reason != _EXPECTED_MESSAGE_GATE_FALLBACK and is_global_main_process():
+        warn_once(
+            logger, _warned_message_gate_fallbacks, reason, "Inkling-2-Mini's message gates run eagerly on %s.", reason
+        )
     normed_hidden = _gate_hidden_norm(self, hidden_states)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([normed_hidden, self.norm(message)], dim=-1)
@@ -620,6 +672,28 @@ def warm_inkling2_attention_residuals(model: nn.Module) -> None:
                 warm_attention_residual_kernels(device, hidden, n_queries, block_dtype, partial_dtype, eps)
 
 
+def message_gate_layouts(model: nn.Module) -> set[tuple[int, float]]:
+    """``(hidden size, norm eps)`` of each message gate of ``model`` whose norm the kernel computes."""
+    return {
+        (module.forget_gate_proj.out_features, module.norm.eps)
+        for module in model.modules()
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate) and isinstance(module.norm, _RMS_NORMS)
+    }
+
+
+def warm_inkling2_message_gates(model: nn.Module) -> None:
+    """Compile the message-gate kernels' forward and backward for each layout of ``model`` on the current CUDA device,
+    over bf16 or fp32 hidden states, messages and projections, so no step compiles one. Rank-local; a no-op with the
+    knob off or no CUDA."""
+    if not uses_message_gate_kernel() or not torch.cuda.is_available():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    dtypes = _MESSAGE_GATE_KERNEL_DTYPES
+    for hidden, eps in sorted(message_gate_layouts(model)):
+        for hidden_dtype, message_dtype, projection_dtype in itertools.product(dtypes, dtypes, dtypes):
+            warm_message_gate_kernels(device, hidden, hidden_dtype, message_dtype, projection_dtype, eps)
+
+
 def head_norm_layouts(model: nn.Module) -> set[tuple[HeadNorm, int, bool]]:
     """``(norm, width, scaled)`` of each attention projection's and relative-logits' head norm of ``model`` that the
     kernel computes."""
@@ -692,6 +766,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_inkling2_attention_residuals)
     register_kernel_warmup(warm_inkling2_head_norms)
     register_kernel_warmup(warm_inkling2_short_convolutions)
+    register_kernel_warmup(warm_inkling2_message_gates)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
