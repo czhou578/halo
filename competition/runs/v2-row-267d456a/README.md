@@ -7,7 +7,7 @@ This is a repeat of the full row on a second machine. The first run of the same 
 ## The run
 
 - Row: `inkling2-mini-sft-lora-1gpu`, all 12 points. At 32k the largest batch is 1, so 11 distinct points run
-- Base: `2e91de0e` (`base_commit`). Head: `267d456a` (branch `ray/submission`, not merged into `work` yet)
+- Base: `2e91de0e` (`base_commit`). Head: `267d456a` (branch `ray/submission`, merged into `work` as `e65920ec`)
 - GPU: one NVIDIA B300 SXM6 PC on Modal, 3 repeats per side, 25 steps, seed 42
 - Wall time 20,362 s (5 h 39 min). Cost about $51 in Modal credits
 - Kit unmodified, and the head did not change during the run
