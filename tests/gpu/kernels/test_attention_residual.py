@@ -90,7 +90,14 @@ def _reference(module, leaf, partial, lead: int) -> tuple[torch.Tensor, ...]:
 
 
 def _states(
-    n_blocks: int, block_dtype, partial_dtype, *, sliced: bool, batch: int = BATCH, tokens: int = TOKENS, blocks_major=False
+    n_blocks: int,
+    block_dtype,
+    partial_dtype,
+    *,
+    sliced: bool,
+    batch: int = BATCH,
+    tokens: int = TOKENS,
+    blocks_major=False,
 ):
     """``(leaf, block states, partial block)``: the block states a view past two leading blocks of the leaf when
     ``sliced``, as the message residual reads the previous pass's blocks. ``blocks_major`` lays the leaf out
@@ -123,9 +130,7 @@ def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype,
         assert fused.call_count == 1, "the kernel ran with the knob off"
     reference = _reference(module, states, partial, 2 if sliced else 0)
     if states is not leaf:  # the gradients compared below are the view's
-        kernel, eager = (
-            (out, grad.permute(1, 2, 0, 3), partial_grad) for out, grad, partial_grad in (kernel, eager)
-        )
+        kernel, eager = ((out, grad.permute(1, 2, 0, 3), partial_grad) for out, grad, partial_grad in (kernel, eager))
     for name, got, want, exact in zip(("output", "block grad", "partial grad"), kernel, eager, reference, strict=True):
         assert got.dtype == want.dtype and got.shape == want.shape, name
         if not exact.numel():
@@ -208,7 +213,14 @@ def run(ctx) -> dict:
         checks,
         "offsets_past_int32",
         lambda: check_matches_the_matmuls(
-            message, MAX_BLOCKS, torch.bfloat16, torch.float32, sliced=True, batch=batch, tokens=tokens, blocks_major=True
+            message,
+            MAX_BLOCKS,
+            torch.bfloat16,
+            torch.float32,
+            sliced=True,
+            batch=batch,
+            tokens=tokens,
+            blocks_major=True,
         ),
     )
     record_check(checks, "warmup_leaves_no_compile", lambda: check_the_warmup_leaves_no_compile(block, message))

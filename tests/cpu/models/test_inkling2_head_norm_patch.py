@@ -14,9 +14,9 @@ from halo.kernels import head_norm
 from halo.kernels.head_norm import HeadNorm
 from halo.models import kernel_warmups
 from halo.models.families.inkling2 import (
+    _find_head_norm,
     _key_value_projection_forward,
     _query_projection_forward,
-    _find_head_norm,
     apply_inkling2_patches,
     head_norm_layouts,
     warm_inkling2_head_norms,
