@@ -51,7 +51,8 @@ full lines are in `result.json`, the kit's own output.
 | 16k×3 | 1.543 | 1.541 | 0% |
 | 32k×1 | 1.409 | 1.406 | 0% |
 
-- The seven points at 8k and up, and every full-batch point, agree within 0.6%. These are bound by the GPU.
+- Every full-batch point, and batch 1 at 16k and 32k, agree within 0.6%. These are bound by the GPU. 8k×1 differs
+  by 3.4%.
 - The gap is at the short batch-1 points, which are bound by the host's CPU. The second machine ran the base 17–31%
   slower there. 1k×1 and 4k×1 alone account for about 3.2 of the 3.5% gap between the geometric means; 8k×1 for 0.3%.
 - So the head's gain on the GPU repeats; what moves is how much CPU-bound launch overhead the host adds at batch 1,
