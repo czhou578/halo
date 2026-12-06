@@ -85,7 +85,10 @@ the default.
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
-  - `HALO_HEAD_NORM_KERNEL=0`: the query, key and value head norms of Inkling 2.
+  - `HALO_ATTENTION_RESIDUAL_KERNEL=0`: the block and message attention
+    residuals of Inkling 2 and Inkling-2-Mini.
+  - `HALO_HEAD_NORM_KERNEL=0`: the query, key and value head norms of Inkling 2
+    and Inkling-2-Mini.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
