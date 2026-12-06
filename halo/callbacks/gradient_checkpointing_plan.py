@@ -29,13 +29,14 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
     fingerprint_mismatches,
+    is_largest_micro_batch,
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
     resolve_policy,
 )
-from halo.models.introspection.loops import is_looped
+from halo.models.introspection.loops import layer_passes
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -95,6 +96,7 @@ class StepMemoryProbe:
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
         self._layer_input = 0
+        self._layer_input_tokens = 0
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
         for layer, checkpoint in self._checkpoint_funcs.items():
@@ -124,6 +126,7 @@ class StepMemoryProbe:
             layer_input_bytes=self._layer_input,
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
+            layer_input_tokens=self._layer_input_tokens,
         )
 
     def _measuring(self, checkpoint: Callable) -> Callable:
@@ -140,6 +143,7 @@ class StepMemoryProbe:
             self._in_backward_recompute = False
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = args[0].untyped_storage().nbytes()
+                self._layer_input_tokens = max(self._layer_input_tokens, args[0].shape[:-1].numel())
             return function(*args, **kwargs)
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
@@ -151,11 +155,12 @@ class StepMemoryProbe:
 
 
 def step_memory_across_ranks(local: StepMemory) -> StepMemory:
-    """COLLECTIVE, one all-reduce: the input takes the world MIN and the rest the MAX, since the prediction shrinks
-    with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
-    reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
+    """COLLECTIVE, one all-reduce: the input bytes and tokens take the world MIN and the rest the MAX, since the
+    prediction shrinks with the input and grows with the peaks and recompute bytes, the budget shrinks with non-torch
+    bytes and the reserved ratio, and every rank must have measured its largest micro-batch. The ratio is each rank's
+    own; the world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    peak, head, backward, recompute, neg_input, world_ratio, non_torch, neg_tokens = rank_max(
         [
             local.peak,
             local.head_phase_peak,
@@ -164,10 +169,11 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            -local.layer_input_tokens,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch, -neg_tokens)
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -237,8 +243,11 @@ def build_plan_context(
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
+    max_length = getattr(training_config, "max_length", None)
     return PlanContext(
         num_layers=len(plan_layers(model)),
+        layer_passes=layer_passes(model.config),
+        micro_batch_tokens=None if max_length is None else training_config.per_device_train_batch_size * max_length,
         gradient_checkpointing=bool(training_config.gradient_checkpointing),
         every_n_layers_configured="every_n_layers" in gc_kwargs,
         offload=bool(gc_kwargs.get("offload", False)),
@@ -249,7 +258,6 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        looped_layers=is_looped(model.config),
     )
 
 
@@ -322,7 +330,16 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        largest = is_largest_micro_batch(world, self.context)
+        floor = self.floor_index if largest else len(candidate_policies(self.context.num_layers)) - 1
+        every_n, predicted = resolve_policy(world, self.context.layer_passes, budget, floor)
+        if not largest and is_global_main_process():
+            logger.warning(
+                f"The checkpointing plan keeps every layer checkpointed: its measured micro-batch carried "
+                f"{world.layer_input_tokens} tokens into a layer on some rank, short of per_device_train_batch_size "
+                f"x max_length ({self.context.micro_batch_tokens}), so a later, longer one could outgrow any lighter "
+                "policy. Pack the rows (packing: true) to plan on them."
+            )
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
