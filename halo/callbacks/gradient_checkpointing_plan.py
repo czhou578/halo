@@ -88,7 +88,9 @@ class StepMemoryProbe:
     checkpoint function, inside the recompute scope it installs: the peak at each micro-step's first backward
     recompute, each recompute's allocation delta, a checkpoint's input size and the peak before the optimizer step.
     transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
-    in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end."""
+    in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end. It also
+    counts each layer's calls in the step's first forward, up to its first backward recompute (the recompute calls the
+    layer again), for :meth:`verify_layer_passes`."""
 
     def __init__(self, model, reader: MemoryReader):
         self._reader = reader
@@ -99,8 +101,10 @@ class StepMemoryProbe:
         self._layer_input_tokens = 0
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        self._first_forward_calls = [0] * len(self._checkpoint_funcs)
+        self._counting_calls = True
+        for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
+            layer._gradient_checkpointing_func = self._measuring(checkpoint, index)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
@@ -129,11 +133,33 @@ class StepMemoryProbe:
             layer_input_tokens=self._layer_input_tokens,
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def verify_layer_passes(self, layer_passes: tuple[int, ...]) -> None:
+        """Raise ``ValueError`` when a layer's calls in the step's first forward differ from its passes per forward as
+        the config gives them (``layer_passes``): a looped model whose config lost all its loop fields would otherwise
+        be priced at one pass per layer. Read after the step."""
+        layers = list(self._checkpoint_funcs)
+        wrong = [
+            f"layer {index} ({type(layers[index]).__name__}) ran {calls} time(s), expected {passes}"
+            for index, (calls, passes) in enumerate(zip(self._first_forward_calls, layer_passes, strict=False))
+            if calls != passes
+        ]
+        if len(layer_passes) != len(layers):
+            wrong.append(f"the config gives passes for {len(layer_passes)} layers, the model has {len(layers)}")
+        if wrong:
+            raise ValueError(
+                "The checkpointing plan counted each text decoder layer's calls in the measured step's first forward, "
+                f"and they differ from the passes per forward the config's loop fields give: {'; '.join(wrong)}. "
+                "Set loop_num_passes, loop_layer_index_start and loop_layer_index_end on the text config, or set "
+                "gradient_checkpointing_plan: off."
+            )
+
+    def _measuring(self, checkpoint: Callable, index: int) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
+            if self._counting_calls and not in_backward_pass():
+                self._first_forward_calls[index] += 1
             return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
 
         return measuring
@@ -148,6 +174,7 @@ class StepMemoryProbe:
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
             self._in_backward_recompute = True
+            self._counting_calls = False  # the first forward is over: later micro-steps are not counted
         start = self._reader.allocated()
         output = function(*args, **kwargs)
         self._recompute.append(self._reader.allocated() - start)
@@ -323,12 +350,21 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
             return
-        reading, self._probe = self._probe.close(), None
+        probe, self._probe = self._probe, None
+        reading = probe.close()
+        reason = None if reading is not None else "no checkpointed layer recomputed in the measured step"
+        if reason is None:
+            try:
+                probe.verify_layer_passes(self.context.layer_passes)
+            except ValueError as error:
+                reason = str(error)
         # Joined before the reduce: a rank raising alone would strand its peers in it.
-        reject_across_ranks(
-            None if reading is not None else "no checkpointed layer recomputed in the measured step",
-            "The checkpointing plan's measurement",
-        )
+        reject_across_ranks(reason, "The checkpointing plan's measurement")
+        if is_global_main_process():
+            logger.info(
+                f"gradient checkpointing plan: layer call counts match layer_passes ({len(self.context.layer_passes)} "
+                "layers)"
+            )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         largest = is_largest_micro_batch(world, self.context)

@@ -275,6 +275,39 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
         assert measured <= predicted <= 1.005 * measured, (k, predicted, measured)
 
 
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+def test_the_probe_counts_the_first_forward_alone_under_gradient_accumulation(kind):
+    """Later micro-steps and the backward recompute call every layer again; only the first forward is counted. MoE
+    checkpoints reentrant (the reference row's mode), dense non-reentrant: each layer's forward runs twice per
+    micro-step either way."""
+    model = _enabled(kind)
+    optimizer = _optimizer(model)
+    tracker = _LiveBytes()
+    _train_step(model, optimizer, tracker)
+    probe = StepMemoryProbe(model, _reader(tracker))
+    # Count every run of the checkpointed function, forward and backward recompute alike; close() restores the layer.
+    layer, forwards = plan_layers(model)[0], []
+    measuring = layer._gradient_checkpointing_func
+
+    @functools.wraps(measuring)
+    def counting(function, *args, **kwargs):
+        def counted(*inner_args, **inner_kwargs):
+            forwards.append(1)
+            return function(*inner_args, **inner_kwargs)
+
+        return measuring(counted, *args, **kwargs)
+
+    layer._gradient_checkpointing_func = counting
+    _train_step(model, optimizer, tracker, probe.mark_backward_end, accumulation=3)
+    probe.close()
+    assert len(forwards) == 2 * 3  # premise: forward and recompute in each of the three micro-steps
+    probe.verify_layer_passes(FLAT)
+    with pytest.raises(ValueError, match="layer 0 .* ran 1 time\\(s\\), expected 2"):
+        probe.verify_layer_passes((2, *FLAT[1:]))
+    with pytest.raises(ValueError, match="passes for 7 layers, the model has 8"):
+        probe.verify_layer_passes(FLAT[1:])
+
+
 def test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_prediction():
     """Priced from the whole step's peak, the backward phase over-reads a relaxed policy once the optimizer phase is
     the fully checkpointed step's peak (short rows, few activations)."""
@@ -507,6 +540,15 @@ def test_a_looped_model_measured_fully_checkpointed_predicts_its_relaxed_peaks()
     reading = probe.close()
     # The probe reads the looped layers' input: two rows of 64 tokens, which an unpacked run compares to its bound.
     assert reading.layer_input_tokens == 2 * 64
+    # The first forward called each layer once per pass, as the loop fields say: nothing raises.
+    probe.verify_layer_passes(passes)
+    # A config with none of the three loop fields reads as one pass per layer; the counted calls catch it. The
+    # Inkling config class defaults and type-checks them, so a plain namespace stands in for the stripped config.
+    stripped = SimpleNamespace(num_hidden_layers=model.config.get_text_config().num_hidden_layers)
+    assert layer_passes(stripped) == (1,) * layers
+    looped_index = passes.index(max(passes))
+    with pytest.raises(ValueError, match=f"layer {looped_index} .* ran {max(passes)} time\\(s\\), expected 1"):
+        probe.verify_layer_passes(layer_passes(stripped))
     for k in (CHECKPOINTING_OFF, 2):
         apply_checkpointing_policy(model, k)
         measured = _looped_step(model, optimizer, tracker)
