@@ -34,12 +34,12 @@ from halo.callbacks.gradient_checkpointing_plan import (
     step_memory_across_ranks,
 )
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.configs.script_arguments import CommonScriptArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
 from halo.entrypoints.script import ScriptContext, configure_balancing_and_build_callbacks
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
-from halo.configs.script_arguments import CommonScriptArguments
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,

@@ -107,7 +107,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if len(ctx.layer_passes) != ctx.num_layers:
+    if ctx.num_layers and len(ctx.layer_passes) != ctx.num_layers:
         reasons.append(
             f"the config gives {len(ctx.layer_passes)} layers' calls per forward for {ctx.num_layers} text decoder "
             "layers, so an unchecked layer's activation sets cannot be priced"
