@@ -52,8 +52,8 @@ points from 1k to 8k depend on the host CPU, and this row ran on a fast host; on
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 16384x1
 ```
 
-One GPU, measured on a B300. From an empty scratch root and HF cache it takes about 5 minutes, the model download
-and the data build included; a second launch takes about 2 minutes.
+One GPU, measured on a B300. From an empty scratch root and HF cache it took 5 to 8 minutes in our runs, the model
+download and the data build included; a second launch takes 2 to 3 minutes.
 
 ## What it builds on
 
