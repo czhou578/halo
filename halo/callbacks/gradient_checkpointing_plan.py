@@ -258,6 +258,7 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
+        plans_unpacked_rows=bool(getattr(trainer_cls, "PLANS_UNPACKED_ROWS", False)),
     )
 
 

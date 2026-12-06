@@ -29,7 +29,8 @@ class StepMemory:
     """Bytes, but for ``layer_input_tokens``. ``head_phase_peak`` is the peak before the first backward recompute,
     ``backward_peak`` before the optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves
     allocated (its uncheckpointed saved set), ``non_torch_bytes`` the memory outside the allocator (CUDA context,
-    DeepEP and NCCL buffers) and ``layer_input_tokens`` the fewest tokens a micro-batch carried into a layer."""
+    DeepEP and NCCL buffers) and ``layer_input_tokens`` the most tokens one micro-batch carried into a layer (the
+    world reading takes the MIN over the ranks of each rank's most)."""
 
     peak: int
     head_phase_peak: int
@@ -46,7 +47,10 @@ class PlanContext:
     """The rank-uniform facts the refusal rules read, and the fingerprint a recorded plan is valid for.
     ``layer_passes`` holds each plan layer's calls per forward (:func:`~halo.models.introspection.loops.layer_passes`)
     and ``micro_batch_tokens`` the most tokens a micro-batch can carry (``per_device_train_batch_size`` ×
-    ``max_length``), None without a ``max_length``."""
+    ``max_length``), None without a ``max_length``. It ignores ``cp_size``: a CP rank's layer sees a shard of the
+    sequence, never the whole bound, so unpacked rows under CP stay fully checkpointed. ``plans_unpacked_rows`` is
+    the trainer's word that one row is one sequence of at most ``max_length`` tokens per forward (SFT); preference
+    and reward trainers concatenate a pair into one forward, so ``max_length`` does not bound their micro-batch."""
 
     num_layers: int
     layer_passes: tuple[int, ...]
@@ -61,6 +65,7 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
+    plans_unpacked_rows: bool = False
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -100,7 +105,12 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows and ctx.micro_batch_tokens is None:
+    if not ctx.packed_rows and not ctx.plans_unpacked_rows:
+        reasons.append(
+            "the collator does not pack the rows and the trainer is not SFT: a preference or reward trainer carries "
+            "each pair in one forward (DPO concatenates chosen and rejected), so max_length bounds no micro-batch"
+        )
+    elif not ctx.packed_rows and ctx.micro_batch_tokens is None:
         reasons.append(
             "the collator does not pack the rows and max_length is unset, so no micro-batch shape bounds the others "
             "(SFT packs them under packing: true or from a corpus pre-processed packed)"
@@ -166,7 +176,9 @@ def is_largest_micro_batch(step: StepMemory, ctx: PlanContext) -> bool:
     """Whether the measured step bounds every later one: packed rows fill each micro-batch, and unpacked rows only
     when the step's micro-batch carried ``per_device_train_batch_size`` × ``max_length`` tokens."""
     return ctx.packed_rows or (
-        ctx.micro_batch_tokens is not None and step.layer_input_tokens >= ctx.micro_batch_tokens
+        ctx.plans_unpacked_rows
+        and ctx.micro_batch_tokens is not None
+        and step.layer_input_tokens >= ctx.micro_batch_tokens
     )
 
 

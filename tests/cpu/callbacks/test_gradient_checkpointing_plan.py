@@ -16,7 +16,7 @@ import torch
 from datasets import Dataset, DatasetDict
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map
-from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers import PretrainedConfig, Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers.modeling_layers import GradientCheckpointingLayer
 from trl import SFTConfig
 
@@ -34,6 +34,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     step_memory_across_ranks,
 )
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.configs import script_arguments
 from halo.configs.script_arguments import CommonScriptArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
@@ -60,6 +61,12 @@ from halo.models.gradient_checkpointing_plan import (
 )
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
+from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
+from halo.trainers.preference.dpo import DistributedDPOTrainer
+from halo.trainers.preference.kto import DistributedKTOTrainer
+from halo.trainers.preference.smpo import SMPOTrainer
+from halo.trainers.reward.bradley_terry import DistributedRewardTrainer
+from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
@@ -403,6 +410,48 @@ def test_unpacked_rows_plan_only_on_a_step_that_reached_batch_times_max_length()
     assert not is_largest_micro_batch(_memory(layer_input_tokens=2 * SEQ - 1), unpacked)
     # Packed rows fill every micro-batch, so their step bounds the others whatever it read.
     assert is_largest_micro_batch(_memory(layer_input_tokens=1), _CLEAN)
+    # A trainer whose forward joins rows (a preference pair) never plans on unpacked rows, whatever the step read.
+    paired = dataclasses.replace(unpacked, plans_unpacked_rows=False)
+    assert not is_largest_micro_batch(_memory(layer_input_tokens=4 * SEQ), paired)
+
+
+def test_an_unpacked_step_short_of_batch_times_max_length_keeps_every_layer_checkpointed(tmp_path):
+    """The callback's not-largest branch: a roomy budget relaxes to off only when the measured step carried the
+    micro-batch bound; one token short, every layer stays checkpointed."""
+    for bound, expected in ((SEQ, CHECKPOINTING_OFF), (SEQ + 1, 1)):
+        context = dataclasses.replace(_CLEAN, packed_rows=False, micro_batch_tokens=bound)
+        tracker = _LiveBytes()
+        callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+        trace, flags = _drive(callback, "dense", tracker, str(tmp_path / str(bound)), 3)
+        assert callback.plan.every_n_layers == expected, bound
+        assert trace[-1][1] == expected and flags == [expected == 1] * LAYERS, bound
+
+
+def test_a_looped_config_missing_a_loop_field_raises():
+    def config(**fields):
+        return PretrainedConfig(num_hidden_layers=LAYERS, **fields)
+
+    assert layer_passes(config()) == FLAT
+    assert layer_passes(config(loop_num_passes=1)) == FLAT
+    assert layer_passes(config(loop_num_passes=3, loop_layer_index_start=2, loop_layer_index_end=6)) == (
+        1,
+        1,
+        3,
+        3,
+        3,
+        3,
+        1,
+        1,
+    )
+    for broken in (
+        {"loop_num_passes": 3},
+        {"loop_num_passes": 3, "loop_layer_index_start": 2},
+        {"loop_layer_index_start": 2, "loop_layer_index_end": 6},
+        {"loop_num_passes": 3, "loop_layer_index_start": 2, "loop_layer_index_end": LAYERS + 1},
+        {"loop_num_passes": 3, "loop_layer_index_start": 4, "loop_layer_index_end": 4},
+    ):
+        with pytest.raises(ValueError, match="a looped config needs all three"):
+            layer_passes(config(**broken))
 
 
 def test_the_environment_switches_the_plan_on_and_refuses_an_unknown_mode(monkeypatch):
@@ -411,7 +460,13 @@ def test_the_environment_switches_the_plan_on_and_refuses_an_unknown_mode(monkey
     monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "auto")
     assert CommonScriptArguments().gradient_checkpointing_plan == "auto"
     monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "off")
-    assert CommonScriptArguments(gradient_checkpointing_plan="auto").gradient_checkpointing_plan == "off"
+    with mock.patch.object(script_arguments.logger, "warning") as warning:
+        assert CommonScriptArguments(gradient_checkpointing_plan="auto").gradient_checkpointing_plan == "off"
+    # An explicit value the environment overrides is named, since no config file shows the override.
+    assert warning.call_count == 1 and "overrides gradient_checkpointing_plan: auto" in warning.call_args[0][0]
+    with mock.patch.object(script_arguments.logger, "warning") as warning:
+        CommonScriptArguments()
+    warning.assert_not_called()  # the environment agrees with the value: nothing to say
     monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "")
     assert CommonScriptArguments(gradient_checkpointing_plan="auto").gradient_checkpointing_plan == "auto"
     monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "on")
@@ -450,6 +505,8 @@ def test_a_looped_model_measured_fully_checkpointed_predicts_its_relaxed_peaks()
     probe = StepMemoryProbe(model, _reader(tracker))
     _looped_step(model, optimizer, tracker, probe.mark_backward_end)
     reading = probe.close()
+    # The probe reads the looped layers' input: two rows of 64 tokens, which an unpacked run compares to its bound.
+    assert reading.layer_input_tokens == 2 * 64
     for k in (CHECKPOINTING_OFF, 2):
         apply_checkpointing_policy(model, k)
         measured = _looped_step(model, optimizer, tracker)
@@ -474,6 +531,7 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
+    plans_unpacked_rows=True,
     fingerprint=FINGERPRINT,
 )
 
@@ -490,6 +548,8 @@ _CLEAN = PlanContext(
         {"trains_on_generated_rollouts": True},
         {"auto_find_batch_size": True},
         {"packed_rows": False},
+        # A trainer whose forward joins rows, under a max_length that would bound SFT's.
+        {"packed_rows": False, "micro_batch_tokens": SEQ, "plans_unpacked_rows": False},
         {"multimodal_rows": True},
         {"layer_passes": FLAT[1:]},
     ],
@@ -515,6 +575,7 @@ def _consensus_worker(rank: int, out_dir: str):
         layer_input_bytes=8 - rank % 2,
         reserved_peak=2600 + 150 * rank,
         non_torch_bytes=30 * rank,
+        layer_input_tokens=SEQ * (1 + rank),
     )
     naive = resolve_policy(local, FLAT, plan_budget_bytes(local, 4800, 8))[0]
     world = step_memory_across_ranks(local)
@@ -537,6 +598,8 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
     assert len({r["naive"] for r in results}) > 1  # without the reduction the ranks would disagree
     assert results[0]["world"]["peak"] == 2600 + 150 * (WORLD - 1)  # the hottest rank governs
     assert results[0]["world"]["layer_input_bytes"] == 7  # and the smallest checkpoint input
+    # The tokens take the MIN, so one rank short of the bound keeps the world fully checkpointed.
+    assert results[0]["world"]["layer_input_tokens"] == SEQ
     assert results[0]["world"]["reserved_peak"] == 2600 + 150 * (WORLD - 1)
     # The most memory outside any rank's allocator: every 4 fits the min-reduced budget, not this one.
     assert results[0]["world"]["non_torch_bytes"] == 30 * (WORLD - 1)
@@ -726,6 +789,11 @@ def test_record_is_written_by_the_save_rank_read_on_every_rank_and_torn_copies_r
 class _PlainTrainer:
     SYNCS_TO_EXTERNAL_GENERATOR = False
     POLICY_GRADIENT_LOSS = False
+    PLANS_UNPACKED_ROWS = True
+
+
+class _PairTrainer(_PlainTrainer):
+    PLANS_UNPACKED_ROWS = False
 
 
 class _RolloutTrainer:
@@ -771,6 +839,8 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
         "does not pack": build(sft(packing=True, max_length=None), packed_rows=False),
+        # DPO, SMPO, KTO and reward join a pair in one forward: max_length bounds no micro-batch of theirs.
+        "not SFT": build(sft(packing=False), packed_rows=False, trainer_cls=_PairTrainer),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -785,6 +855,18 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+
+
+def test_only_sft_trainers_plan_on_unpacked_rows():
+    assert DistributedSFTTrainer.PLANS_UNPACKED_ROWS
+    for trainer in (
+        DistributedDPOTrainer,
+        SMPOTrainer,
+        DistributedKTOTrainer,
+        DistributedRewardTrainer,
+        DistributedSelfDistillationTrainer,
+    ):
+        assert not trainer.PLANS_UNPACKED_ROWS, trainer.__name__
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):

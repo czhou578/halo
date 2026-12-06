@@ -96,6 +96,8 @@ class DistributedSelfDistillationTrainer(
     LOSS_READS_LOGITS = True
     # Its loss stores its terms through StoredMetricsMixin and records none of the SFT loss metrics.
     RECORDS_LOSS_METRICS = False
+    # The privileged teacher forwards a separate, longer sequence than the student's max_length.
+    PLANS_UNPACKED_ROWS = False
     _chunked_loss_modules: _ChunkedLossModules | None = None
     PP_REFUSAL = (
         "the privileged-teacher term needs a second, no-grad forward of the WHOLE model per batch on "

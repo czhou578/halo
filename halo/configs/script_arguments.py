@@ -1,6 +1,7 @@
 """The arguments training scripts share: ``ModelArguments``, ``CommonScriptArguments`` and the field bundles several
 script-argument and trainer-config dataclasses mix in."""
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, get_args
 
@@ -21,9 +22,11 @@ from halo.env import env_str, torch_trace_dir
 from halo.model_loading.tokenizer_backend import TokenizerBackend
 from halo.models.moe.balancing import BalancingMode
 
-_DEFAULT_PROJECT = "default-project"
+logger = logging.getLogger(__name__)
 
 GradientCheckpointingPlanMode = Literal["off", "auto"]
+
+_DEFAULT_PROJECT = "default-project"
 
 DEFAULT_ANSWER_FIELD = "answer"
 
@@ -284,7 +287,8 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
             "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
-            "SFT rows, or unpacked ones whose measured micro-batch fills max_length; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
+            "SFT rows, or unpacked SFT rows whose measured micro-batch fills max_length; refused under PP, "
+            "torch_compile, auto_find_batch_size, RL rollouts, other trainers' unpacked rows, multimodal rows, "
             "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
             "off. HALO_GRADIENT_CHECKPOINTING_PLAN, when set, overrides it. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
@@ -381,6 +385,13 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
                 raise ValueError(
                     f"HALO_GRADIENT_CHECKPOINTING_PLAN={plan!r} is not a gradient_checkpointing_plan mode: set it to "
                     f"one of {get_args(GradientCheckpointingPlanMode)}, or unset it to read the config."
+                )
+            if plan != self.gradient_checkpointing_plan:
+                # The config or CLI value (or the default) loses to the environment: say so, as no file shows it.
+                log = logger.warning if self.gradient_checkpointing_plan != "off" else logger.info
+                log(
+                    f"HALO_GRADIENT_CHECKPOINTING_PLAN={plan} overrides gradient_checkpointing_plan: "
+                    f"{self.gradient_checkpointing_plan} from the config, the command line or the default."
                 )
             self.gradient_checkpointing_plan = plan
         super().__post_init__()

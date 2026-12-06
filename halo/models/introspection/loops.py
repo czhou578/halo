@@ -17,15 +17,23 @@ _MESSAGE_INPUT_ATTR = "message_input"
 
 def layer_passes(config) -> tuple[int, ...]:
     """Each decoder layer's calls per forward, by layer index: ``loop_num_passes`` inside the looped span, 1 outside
-    it and on every layer of a model that loops nothing. Empty for a config declaring no depth."""
+    it and on every layer of a model that loops nothing (no loop field, or one pass). Empty for a config declaring no
+    depth. A looped config (``loop_num_passes`` above 1, or a span with no pass count) missing a field, or with a span
+    outside its layers, raises: the pass counts read off it would be wrong."""
     text = text_config(config)
     depth = getattr(text, "num_hidden_layers", None)
     if not isinstance(depth, int):
         return ()
-    passes = getattr(text, "loop_num_passes", None) or 1
+    passes = getattr(text, "loop_num_passes", None)
     start, end = getattr(text, "loop_layer_index_start", None), getattr(text, "loop_layer_index_end", None)
-    if passes <= 1 or start is None or end is None:
+    if (passes is None and start is None and end is None) or (passes is not None and passes <= 1):
         return (1,) * depth
+    if passes is None or start is None or end is None or not 0 <= start < end <= depth:
+        raise ValueError(
+            f"{type(text).__name__} declares a loop with loop_num_passes={passes!r}, loop_layer_index_start="
+            f"{start!r}, loop_layer_index_end={end!r} on {depth} layers: a looped config needs all three, with "
+            "0 <= start < end <= num_hidden_layers, so each layer's calls per forward are known."
+        )
     return tuple(passes if start <= index < end else 1 for index in range(depth))
 
 

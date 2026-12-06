@@ -66,6 +66,8 @@ Set these per run:
   with checkpointing on can beat the largest that fits with it off. On SFT keep it on and set
   `gradient_checkpointing_plan: auto` (or `HALO_GRADIENT_CHECKPOINTING_PLAN=auto`) instead: it measures step 2 and
   checkpoints only the layers the memory needs ([Callbacks](../agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback) ↗).
+  Unpacked rows of mixed length stay fully checkpointed: the plan relaxes only on
+  packed rows or on a measured step that filled `per_device_train_batch_size` × `max_length`.
 - **`packing: true`** on a corpus of short rows; `padding_free: true` gains
   less. Where SFT rows share long prefixes (GPT-OSS, Qwen3, Qwen3.5/3.6,
   GLM-5 Next), `tree_packing: true` stores each prefix once, at some extra

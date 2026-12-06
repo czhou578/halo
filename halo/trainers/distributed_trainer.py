@@ -216,6 +216,9 @@ class DistributedTrainerMixin(
     SYNCS_TO_EXTERNAL_GENERATOR: ClassVar[bool] = False
     # What adds the router aux loss: the model's ``labels`` forward, TRL's own loss, or nothing.
     ROUTER_AUX_LOSS_ADDED_BY: ClassVar[Literal["model_forward", "trl_loss"] | None] = None
+    # One unpacked row is one sequence of at most max_length tokens per forward, so gradient_checkpointing_plan: auto
+    # may plan on a step that reached per_device_train_batch_size x max_length. Off where a forward joins rows.
+    PLANS_UNPACKED_ROWS: ClassVar[bool] = False
     # compute_loss returns the batch's own mean: HF must neither rescale it nor drop its /grad_accum division.
     LOSS_IS_OWN_MEAN: ClassVar[bool] = False
     # A trainer's way around holding a frozen reference, named by every reference warning and refusal.
