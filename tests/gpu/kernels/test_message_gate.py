@@ -2,7 +2,7 @@
 """Inkling-2-Mini's message-gate kernels against the eager gate, at Mini's width over strided bf16 and fp32 inputs:
 output and every input and weight gradient as close to an fp64 reference as eager, also at the row's largest shapes.
 A wrapped projection keeps the eager ``tanh``, the tiny Inkling-2-Mini trains alike with the kernels on, the peak
-stays at or below eager's, the knob off runs eager, and the load-time warm-up leaves nothing to compile."""
+stays at or below eager's, saved-tensor copies change no gradient, and the warm-up leaves nothing to compile."""
 
 import os
 from types import SimpleNamespace
@@ -184,6 +184,18 @@ def check_the_tiny_model_trains_alike() -> None:
     assert gap < 1e-4 and grad_gap < 1e-4, (gap, grad_gap, worst)
 
 
+def check_saved_copies_give_the_same_gradients() -> None:
+    """Under ``save_on_cpu``, which hands the backward contiguous copies of strided inputs, every gradient is the one
+    the kernels give on the saved views themselves."""
+    gate = _gate(BF16, FP32)
+    hidden_leaf, hidden, message_leaf, message = _inputs(BF16, FP32)
+    direct = _run(gate, hidden_leaf, hidden, message_leaf, message, "1")
+    with torch.autograd.graph.save_on_cpu():
+        copied = _run(gate, hidden_leaf, hidden, message_leaf, message, "1")
+    for name, a, b in zip(("output", "hidden", "message", "down", "forget", "gain"), direct, copied, strict=True):
+        torch.testing.assert_close(b, a, rtol=0, atol=0, msg=lambda m, name=name: f"{name}: {m}")
+
+
 def check_peak_memory_at_or_below_eager() -> None:
     """One gate's forward and backward at 8k tokens, frozen weights as under LoRA: the kernels' peak above their
     inputs is at most the eager gate's."""
@@ -240,6 +252,7 @@ def run(ctx) -> dict:
     for batch, tokens in JUDGED_SHAPES:
         record_check(checks, f"judged_shape[{batch}x{tokens}]", lambda: check_matches_eager(CASES[0], batch, tokens))
     record_check(checks, "tiny_model_trains_alike", check_the_tiny_model_trains_alike)
+    record_check(checks, "saved_copies_same_gradients", check_saved_copies_give_the_same_gradients)
     record_check(checks, "peak_at_or_below_eager", check_peak_memory_at_or_below_eager)
     record_check(checks, "warmup_leaves_no_compile", check_the_warmup_leaves_no_compile)
     log(f"  {sum(checks.values())}/{len(checks)} checks passed")
