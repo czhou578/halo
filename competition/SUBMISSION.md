@@ -16,12 +16,12 @@ update this file in the same commit as the manifest, and state no number here th
 ## What changed and why
 
 Six changes to Halo's Inkling 2 path, in `halo/kernels/` and `halo/models/`. Triton kernels fuse the softcapped SwiGLU
-of the experts, the block and message attention residuals, the query, key and value head norms with the relative-logit
-clips, and the four short convolutions of a layer. The relative FlexAttention runs a padded batch as one call, not one
-call per row. The message gates share one hidden-state norm where their inputs are the same tensor, and two
-projections run as one matmul. Each kernel reads its inputs once and keeps no fp32 copy of them, so a step launches
-fewer kernels and the peak memory falls at every measured point. The loss matches the base within the kit's checks at
-all 11 points.
+of the experts (a fifth combine in Halo's own fused GLU kernel), the block and message attention residuals, the query,
+key and value head norms with the relative-logit clips, and the four short convolutions of a layer. The relative
+FlexAttention runs a padded batch as one call, not one call per row. The message gates share one hidden-state norm
+where their inputs are the same tensor, and two projections run as one matmul. Each change replaces a chain of small
+launches, so a step launches fewer kernels and the peak memory falls at every measured point. The loss matches the
+base within the kit's checks at all 11 points.
 
 ## Result
 
@@ -54,14 +54,15 @@ One GPU, measured on a B300, about 3 minutes.
 
 ## What it builds on
 
-Nothing.
+Nothing from outside Halo.
 
 ## Limits
 
 - Measured on one B300 with LoRA on Inkling-2-Mini only: no other GPU type, no multi-GPU run and no full fine-tune
   was measured.
 - At 1k tokens and batch 1 the step is bound by the CPU, and one of the two rows counts that point as within noise.
-- A full fine-tune trains the residual queries, so its attention residuals run the eager path.
+- A full fine-tune trains the residual queries and the head-norm scales, so its attention residuals and head norms
+  run the eager path.
 - The kernels take bf16 or fp32 inputs on CUDA; another dtype, a CPU run and a KV cache run the stock modules.
 - On one GPU the attention graphs compile in the first steps of a run.
 - The batched attention call and the shared gate norm have no environment switch; each of the four Triton kernels
