@@ -115,10 +115,8 @@ def _residual_fallback(
 
 def _attention_residual(module, block_states, partial_block_states, queries):
     """``[..., queries, hidden]`` in fp32: ``queries`` attend over the RMS-normed block states and partial block,
-    on :func:`attention_residual` where it runs, else as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times the
-    matmuls' peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention, the same two
-    matmuls."""
+    on :func:`attention_residual` where it runs, else as upstream's eager attention computes it: two matmuls and a
+    softmax over the blocks, never SDPA, whose backward holds a gradient tile of a whole query block per position."""
     reason = _residual_fallback(block_states, partial_block_states, queries)
     if reason is None:
         return attention_residual(block_states, partial_block_states, queries, module.norm.eps)
@@ -153,7 +151,7 @@ _SHARED_HIDDEN_NORM_ATTR = "_inkling2_shared_hidden_norm"
 _QKV_MESSAGE_GATES = ("q_message_gate", "k_message_gate", "v_message_gate")
 
 
-def _plain_linear(linear: nn.Module) -> bool:
+def _is_plain_linear(linear: nn.Module) -> bool:
     """A bias-free ``nn.Linear`` that nothing wraps: no FSDP2 or PEFT subclass, no hooks, a plain weight tensor. Its
     weight can join another's in one matmul without skipping anything its own call would run."""
     return (
@@ -188,7 +186,7 @@ def _gate_activations(self, gate_hidden_states: torch.Tensor) -> tuple[torch.Ten
     """``tanh`` of the forget and message projections. The two read the same input, so where both are plain linears
     at one dtype they run as one matmul and one ``tanh``; otherwise each runs through its own call."""
     forget, message = self.forget_gate_proj, self.message_gate_proj
-    if _plain_linear(forget) and _plain_linear(message) and forget.weight.dtype == message.weight.dtype:
+    if _is_plain_linear(forget) and _is_plain_linear(message) and forget.weight.dtype == message.weight.dtype:
         weight = torch.cat([forget.weight, message.weight])
         both = F.linear(gate_hidden_states.to(weight.dtype), weight).float().tanh()
         return both.split([forget.out_features, message.out_features], dim=-1)
@@ -232,7 +230,7 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
-def _resolve_head_norm(norm: nn.Module) -> tuple[HeadNorm, torch.Tensor | None] | None:
+def _find_head_norm(norm: nn.Module) -> tuple[HeadNorm, torch.Tensor | None] | None:
     """The kernel's norm and the scale computing ``norm``'s forward, or None for a module it does not compute."""
     if isinstance(norm, _LOG_SCALED_L2_CLIPS):
         log_scale = norm.log_scale
@@ -274,7 +272,7 @@ def _head_norm(
 ) -> torch.Tensor:
     """``norm(states[, position_ids])`` on the fused kernel where it runs, laid out ``[batch, heads, seq, width]``
     under ``heads_major``, else on the module."""
-    resolved = _resolve_head_norm(norm)
+    resolved = _find_head_norm(norm)
     reason = _head_norm_fallback(resolved, states, position_ids)
     if reason is None:
         head_norm, scale = resolved
@@ -419,7 +417,7 @@ def _convolution_fallback(hidden_states, cache, kwargs, *dtypes: torch.dtype) ->
     return None
 
 
-def _runs_convolution_kernel(hidden_states, cache, kwargs, *dtypes: torch.dtype) -> bool:
+def _uses_convolution_kernel(hidden_states, cache, kwargs, *dtypes: torch.dtype) -> bool:
     reason = _convolution_fallback(hidden_states, cache, kwargs, *dtypes)
     if reason is not None and reason != _EXPECTED_CONVOLUTION_FALLBACK and is_global_main_process():
         warn_once(
@@ -453,7 +451,7 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         weight = self.conv1d.weight
-        if self.conv1d.bias is None and _runs_convolution_kernel(hidden_states, cache, kwargs, weight.dtype):
+        if self.conv1d.bias is None and _uses_convolution_kernel(hidden_states, cache, kwargs, weight.dtype):
             positions = _kernel_positions(self, hidden_states)
             return short_convolution(hidden_states, weight.squeeze(1).float(), _kernel_mask(conv_mask), positions)
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
@@ -489,7 +487,7 @@ def _dynamic_short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         static_weight = self.static_weight
-        if _runs_convolution_kernel(hidden_states, cache, kwargs, static_weight.dtype, self.weight_proj.weight.dtype):
+        if _uses_convolution_kernel(hidden_states, cache, kwargs, static_weight.dtype, self.weight_proj.weight.dtype):
             positions = _kernel_positions(self, hidden_states)
             dynamic_weights = self.weight_proj(dynamic_input)
             return dynamic_short_convolution(
@@ -633,7 +631,7 @@ def head_norm_layouts(model: nn.Module) -> set[tuple[HeadNorm, int, bool]]:
             width = module.proj.shape[0]
         else:
             continue
-        resolved = _resolve_head_norm(module.norm)
+        resolved = _find_head_norm(module.norm)
         if resolved is not None:
             layouts.add((resolved[0], width, resolved[1] is not None))
     return layouts

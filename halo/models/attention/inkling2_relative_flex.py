@@ -42,8 +42,9 @@ _TILE = 128
 _MIN_ROW_LENGTH = _TILE + 1
 
 # Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
-# inputs requiring grad or none) and batch class (one row or several), so it compiles four graphs per signature, all at
-# warm-up. Dynamic, so each micro-batch's length and batch size reuse them.
+# inputs requiring grad or none) and batch class (one row or several), so it compiles four graphs per signature: at
+# warm-up on two or more ranks, at first use on one, where the load skips the fenced warm-up. Dynamic, so each
+# micro-batch's length and batch size reuse them.
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)

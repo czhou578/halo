@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Inkling 2's fused attention residual kernel against the eager matmuls it replaces, at Inkling-2-Mini's width: the
 block residual's one query and the message residual's four, every block count a Mini layer sees, bf16 and fp32 states
-as the decoder hands them, outputs and both input gradients. A load-time warm-up leaves no step a kernel to compile,
-the knob off and trainable queries run the matmuls."""
+as the decoder hands them, outputs and both input gradients, also at the reference row's largest shapes and on a stack
+whose block offsets pass 2**31 elements. A load-time warm-up leaves no step a kernel to compile, the knob off and
+trainable queries run the matmuls."""
 
 import os
 from types import SimpleNamespace
@@ -29,6 +30,11 @@ BATCH, TOKENS = 2, 1031
 # attention input, the message residual) or fp32 (the MLP input, the final input after a block boundary).
 DTYPE_PAIRS = ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32))
 KERNELS = (attention_residual._attention_residual_fwd_kernel, attention_residual._attention_residual_bwd_kernel)
+# The reference row's largest shapes at Mini's most finished blocks: 8k at batch 6 and 32k at batch 1. Six rows of 32k
+# stacked blocks-major put a state past five blocks over 2**31 elements from the stack's start.
+JUDGED_SHAPES = ((6, 8192), (1, 32768))
+WIDE_STACK = (6, 32768)
+MAX_BLOCKS = 5
 
 
 def _modules() -> tuple[torch.nn.Module, torch.nn.Module]:
@@ -83,30 +89,43 @@ def _reference(module, leaf, partial, lead: int) -> tuple[torch.Tensor, ...]:
     return out.detach(), leaf.grad, partial.grad
 
 
-def _states(n_blocks: int, block_dtype, partial_dtype, *, sliced: bool):
+def _states(
+    n_blocks: int, block_dtype, partial_dtype, *, sliced: bool, batch: int = BATCH, tokens: int = TOKENS, blocks_major=False
+):
     """``(leaf, block states, partial block)``: the block states a view past two leading blocks of the leaf when
-    ``sliced``, as the message residual reads the previous pass's blocks."""
+    ``sliced``, as the message residual reads the previous pass's blocks. ``blocks_major`` lays the leaf out
+    ``[blocks, batch, tokens, hidden]`` and hands a permuted view, so each state is a whole stack of rows apart."""
     generator = torch.Generator(device=DEV).manual_seed(n_blocks)
     lead = 2 if sliced else 0
     # Per-block scales, so the norm matters.
-    scales = torch.logspace(-1, 1, n_blocks + lead, device=DEV)[:, None]
-    leaf = torch.randn(BATCH, TOKENS, n_blocks + lead, HIDDEN, device=DEV, generator=generator) * scales
-    leaf = leaf.to(block_dtype).requires_grad_()
-    partial = (torch.randn(BATCH, TOKENS, HIDDEN, device=DEV, generator=generator) * 3).to(partial_dtype)
-    return leaf, leaf[..., lead:, :], partial.requires_grad_()
+    scales = torch.logspace(-1, 1, n_blocks + lead, device=DEV)
+    if blocks_major:
+        leaf = torch.randn(n_blocks + lead, batch, tokens, HIDDEN, device=DEV, generator=generator, dtype=block_dtype)
+        leaf = leaf.mul_(scales.to(block_dtype)[:, None, None, None]).requires_grad_()
+        states = leaf.permute(1, 2, 0, 3)
+    else:
+        leaf = torch.randn(batch, tokens, n_blocks + lead, HIDDEN, device=DEV, generator=generator) * scales[:, None]
+        leaf = leaf.to(block_dtype).requires_grad_()
+        states = leaf
+    partial = (torch.randn(batch, tokens, HIDDEN, device=DEV, generator=generator) * 3).to(partial_dtype)
+    return leaf, states, states[..., lead:, :], partial.requires_grad_()
 
 
-def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype, *, sliced: bool) -> None:
+def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype, *, sliced: bool, **shape) -> None:
     """The kernel's output and gradients sit as close to an fp64 reference as the matmuls' do: both sum in fp32 in
     different orders, so neither matches the other bit for bit."""
-    leaf, block_states, partial = _states(n_blocks, block_dtype, partial_dtype, sliced=sliced)
+    leaf, states, block_states, partial = _states(n_blocks, block_dtype, partial_dtype, sliced=sliced, **shape)
     apply = attention_residual._AttentionResidual.apply
     with patch.object(attention_residual._AttentionResidual, "apply", wraps=apply) as fused:
         kernel = _run(module, leaf, block_states, partial, "1")
         assert fused.call_count == 1, "the kernel did not run with the knob on"
         eager = _run(module, leaf, block_states, partial, "0")
         assert fused.call_count == 1, "the kernel ran with the knob off"
-    reference = _reference(module, leaf, partial, 2 if sliced else 0)
+    reference = _reference(module, states, partial, 2 if sliced else 0)
+    if states is not leaf:  # the gradients compared below are the view's
+        kernel, eager = (
+            (out, grad.permute(1, 2, 0, 3), partial_grad) for out, grad, partial_grad in (kernel, eager)
+        )
     for name, got, want, exact in zip(("output", "block grad", "partial grad"), kernel, eager, reference, strict=True):
         assert got.dtype == want.dtype and got.shape == want.shape, name
         if not exact.numel():
@@ -118,6 +137,8 @@ def check_matches_the_matmuls(module, n_blocks: int, block_dtype, partial_dtype,
         assert kernel_error <= 2 * eager_error + floor, f"{name}: kernel {kernel_error:.3g}, matmuls {eager_error:.3g}"
     if sliced:
         assert not kernel[1][..., :2, :].any(), "a gradient reached the blocks before the slice"
+    del leaf, states, block_states, partial, kernel, eager, reference
+    torch.cuda.empty_cache()
 
 
 def _compiled_binaries(kernel) -> int:
@@ -137,7 +158,7 @@ def check_the_warmup_leaves_no_compile(block, message) -> None:
             for n_blocks in (1, 2, 5):
                 for block_dtype, partial_dtype in DTYPE_PAIRS:
                     for module in (block, message):
-                        _, states, partial = _states(n_blocks, block_dtype, partial_dtype, sliced=True)
+                        *_, states, partial = _states(n_blocks, block_dtype, partial_dtype, sliced=True)
                         partial = partial[:, :tokens].detach().requires_grad_()
                         _forward(module, states[:, :tokens], partial).sum().backward()
     finally:
@@ -147,7 +168,7 @@ def check_the_warmup_leaves_no_compile(block, message) -> None:
 
 def check_trainable_queries_run_the_matmuls(module) -> None:
     """The kernel computes no query gradient, so trainable queries take the matmuls and get theirs."""
-    leaf, block_states, partial = _states(2, torch.bfloat16, torch.float32, sliced=False)
+    leaf, _, block_states, partial = _states(2, torch.bfloat16, torch.float32, sliced=False)
     module.query.requires_grad_(True)
     try:
         with patch.object(attention_residual._AttentionResidual, "apply", side_effect=AssertionError("kernel ran")):
@@ -172,6 +193,24 @@ def run(ctx) -> dict:
                     f"matches_the_matmuls_{label}",
                     lambda: check_matches_the_matmuls(module, n_blocks, block_dtype, partial_dtype, sliced=sliced),
                 )
+    for name, module, sliced in (("block", block, False), ("message", message, True)):
+        for batch, tokens in JUDGED_SHAPES:
+            record_check(
+                checks,
+                f"judged_shape_{name}[{batch}x{tokens}]",
+                lambda: check_matches_the_matmuls(
+                    module, MAX_BLOCKS, torch.bfloat16, torch.float32, sliced=sliced, batch=batch, tokens=tokens
+                ),
+            )
+    batch, tokens = WIDE_STACK
+    assert (MAX_BLOCKS + 1) * batch * tokens * HIDDEN > 2**31, "premise: the stack's offsets pass int32"
+    record_check(
+        checks,
+        "offsets_past_int32",
+        lambda: check_matches_the_matmuls(
+            message, MAX_BLOCKS, torch.bfloat16, torch.float32, sliced=True, batch=batch, tokens=tokens, blocks_major=True
+        ),
+    )
     record_check(checks, "warmup_leaves_no_compile", lambda: check_the_warmup_leaves_no_compile(block, message))
     record_check(checks, "trainable_block_queries", lambda: check_trainable_queries_run_the_matmuls(block))
     record_check(checks, "trainable_message_queries", lambda: check_trainable_queries_run_the_matmuls(message))

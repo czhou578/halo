@@ -16,7 +16,7 @@ from halo.models import kernel_warmups
 from halo.models.families.inkling2 import (
     _key_value_projection_forward,
     _query_projection_forward,
-    _resolve_head_norm,
+    _find_head_norm,
     apply_inkling2_patches,
     head_norm_layouts,
     warm_inkling2_head_norms,
@@ -108,11 +108,11 @@ def test_each_norm_resolves_to_its_kernel_norm(modeling):
     prefix = PREFIXES[modeling]
     log_scaled = getattr(modeling, f"{prefix}LogScaledL2Clip")(config, HEADS, WIDTH, 5.0)
     scaled = getattr(modeling, f"{prefix}ScaledL2Clip")(HEADS, WIDTH, 6.0)
-    assert _resolve_head_norm(log_scaled) == (HeadNorm.l2_clip(5.0, 0.1, 4), log_scaled.scale)
-    assert _resolve_head_norm(scaled) == (HeadNorm.l2_clip(6.0), scaled.scale)
-    assert _resolve_head_norm(getattr(modeling, f"{prefix}L2Clip")(7.0)) == (HeadNorm.l2_clip(7.0), None)
-    assert _resolve_head_norm(getattr(modeling, f"{prefix}UnweightedRMSNorm")(1e-5)) == (HeadNorm.rms(1e-5), None)
-    assert _resolve_head_norm(torch.nn.LayerNorm(WIDTH)) is None
+    assert _find_head_norm(log_scaled) == (HeadNorm.l2_clip(5.0, 0.1, 4), log_scaled.scale)
+    assert _find_head_norm(scaled) == (HeadNorm.l2_clip(6.0), scaled.scale)
+    assert _find_head_norm(getattr(modeling, f"{prefix}L2Clip")(7.0)) == (HeadNorm.l2_clip(7.0), None)
+    assert _find_head_norm(getattr(modeling, f"{prefix}UnweightedRMSNorm")(1e-5)) == (HeadNorm.rms(1e-5), None)
+    assert _find_head_norm(torch.nn.LayerNorm(WIDTH)) is None
 
 
 def test_apply_installs_the_projections_and_the_warmup():
@@ -132,7 +132,7 @@ def test_the_warmup_covers_every_head_norm_a_forward_runs(family):
     seen = set()
 
     def record(norm, args, _output):
-        head, scale = _resolve_head_norm(norm)
+        head, scale = _find_head_norm(norm)
         seen.add((head, args[0].shape[-1], scale is not None))
 
     hooks = [

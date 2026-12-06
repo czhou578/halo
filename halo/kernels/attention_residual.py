@@ -31,7 +31,9 @@ def _launch(n_rows: int, hidden: int, n_queries: int) -> tuple[tuple[int], dict]
 
 @triton.jit
 def _load_state(blocks_ptr, partial_ptr, row, state, n_blocks, n_cols, stride_row, stride_state, cols, col_mask):
-    """State ``state`` of ``row`` in fp32: a finished block below ``n_blocks``, the partial block at it, zeros past."""
+    """State ``state`` of ``row`` in fp32: a finished block below ``n_blocks``, the partial block at it, zeros past.
+    ``state`` is widened to int64 like ``row``, since a strided stack of long rows passes 2**31 elements."""
+    state = tl.cast(state, tl.int64)
     block = tl.load(
         blocks_ptr + row * stride_row + state * stride_state + cols, mask=col_mask & (state < n_blocks), other=0.0
     )

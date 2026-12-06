@@ -2,19 +2,22 @@
 """Inkling 2 on ``inkling2_relative_flex``: the tiny model's logits and parameter gradients match the eager path on a
 batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and at 300
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
-the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
+the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens, and after the load-time warm-up
+no batch size or length a later step brings compiles a graph;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
 import time
 
 import torch
+import torch._dynamo.utils
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
+    warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -99,6 +102,33 @@ def check_packed_documents_stay_apart(family: str = "inkling2_text") -> None:
     assert grad_gap < TOLERANCE, (
         f"{name} gradient of the packed row differs from the documents alone by {grad_gap:.2e}"
     )
+
+
+def check_the_warmup_leaves_no_compile() -> None:
+    """The bf16 tiny Inkling-2-Mini, warmed as the load warms it, then trained and run forward-only at batch sizes and
+    lengths the warm-up never saw: no step compiles a graph. Eager steps at the same shapes run first, so anything else
+    the model compiles is compiled before the count starts."""
+    model = _model("inkling2_loop_text").to(torch.bfloat16).train()
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    shapes = [(batch, length) for batch in (1, 2, 3, 6) for length in (LENGTH, SEVERAL_TILES, 1031)]
+
+    def steps() -> None:
+        for batch, length in shapes:
+            input_ids = torch.randint(3, model.config.vocab_size, (batch, length), device=DEV, generator=generator)
+            _forward_backward(model, input_ids)
+            with torch.no_grad():
+                model(input_ids=input_ids, use_cache=False)
+
+    _use(model, "eager")
+    steps()
+    _use(model, INKLING2_RELATIVE_FLEX)
+    warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16)
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    assert graphs, "premise: the warm-up compiled graphs"
+    steps()
+    later = torch._dynamo.utils.counters["stats"]["unique_graphs"] - graphs
+    log(f"  {graphs} graphs at warm-up, {later} after it over {len(shapes)} batch sizes and lengths")
+    assert not later, f"{later} graph(s) compiled after the warm-up"
 
 
 class _Layer(torch.nn.Module):
@@ -241,6 +271,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "mini_packed_documents_stay_apart", lambda: check_packed_documents_stay_apart("inkling2_loop_text")
     )
+    record_check(checks, "warmup_leaves_no_compile", check_the_warmup_leaves_no_compile)
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     return {"checks": checks}
