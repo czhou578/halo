@@ -224,9 +224,8 @@ def _layout(tensor: torch.Tensor) -> tuple:
 
 
 class _Roots(torch.autograd.Function):
-    """The inputs as the kernel graph's roots, joined to a scalar leaf, so no AccumulateGrad node keeps their memory
-    alive, as a detached leaf's would. Each is a fresh tensor on its input's storage, not a view, as the warmed graphs
-    took no view. Their gradients are read at the edges into this node."""
+    """Fresh tensors on the inputs' storages, joined to a scalar leaf, so no AccumulateGrad node keeps their memory
+    alive, as a detached leaf's would."""
 
     @staticmethod
     def forward(ctx, anchor, *tensors):
@@ -237,6 +236,17 @@ class _Roots(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grads):
         return (None, *grads)
+
+
+def _graph_roots(anchor: torch.Tensor, inputs) -> tuple[torch.Tensor, ...]:
+    """The kernel graph's inputs, laid out as the recompute hands them over: a view (the relative logits, transposed)
+    stays a view of a root on its base, as the compiled graphs guard on it. Their gradients are read at the edges
+    into each root's ``grad_fn``."""
+    bases = _Roots.apply(anchor, *(t if t._base is None else t._base for t in inputs))
+    return tuple(
+        base if t._base is None else base.as_strided(t.shape, t.stride(), t.storage_offset())
+        for t, base in zip(inputs, bases, strict=True)
+    )
 
 
 class _KeptCall(NamedTuple):
@@ -252,7 +262,7 @@ def _first_pass_kept_for_replay(slot: dict, inputs, block_mask: BlockMask, scali
     global _warned_aliased
     anchor = torch.zeros((), device=inputs[0].device, requires_grad=True)
     with torch.enable_grad():
-        roots = _Roots.apply(anchor, *inputs)
+        roots = _graph_roots(anchor, inputs)
         deferred = _DeferredInputs(roots)
         with torch.autograd.graph.saved_tensors_hooks(deferred.pack, deferred.unpack):
             out, lse = _flex(*roots, block_mask, scaling)
