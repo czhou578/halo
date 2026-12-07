@@ -252,11 +252,23 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
 
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
+# Set by a feature that replays first-pass results in a recompute: every layer checkpoint then runs in a recompute
+# scope, not only those the EP path installs.
+_scope_every_checkpoint = False
+
+
+def scope_every_checkpoint() -> None:
+    """From now on, scope each checkpointing layer's checkpoint function at its next training call. Idempotent."""
+    global _scope_every_checkpoint
+    _scope_every_checkpoint = True
+
 
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
+        if _scope_every_checkpoint:
+            self._gradient_checkpointing_func = scoped_checkpoint_func(self._gradient_checkpointing_func)
     return _stock_layer_call(self, *args, **kwargs)
 
 
