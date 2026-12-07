@@ -31,7 +31,7 @@ track: "opt-gemma"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Gemma 4 data preparation skips the rejected-row filter when no row is rejected, and forked map workers inherit the tokenizer: 1.69x input rows/s on 16 CPUs"
+title: "Gemma 4 data preparation skips the rejected-row filter when no row is rejected, and forked map workers inherit the tokenizer: 1.58x input rows/s on 16 CPUs"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Two changes to Halo's dataset maps, in halo/data/pipeline/ and halo/data/preprocessed/tokenization.py. First, after the tokenize map, Halo ran a second map over every row to drop the rejection rows a row processor returns (an empty input_ids or an all-zero attention_mask). On this row it drops none. A new check, is_free_of_rejected_rows, reads the input_ids and attention_mask columns once as Arrow buffers, vectorized, and the filter runs only when that read finds a rejection row or cannot decide (a null, a type it does not read, another filter field). Second, a multi-worker map pickled its callable once, and every worker unpickled it. Gemma 4's row processor carries its tokenizer, so the pickle took seconds in the main process before any worker started, and each worker took seconds to rebuild it. When the map's pool forks, the callable now stays in the parent's memory under the map's cache key, and each worker takes it from the memory it inherited. Other start methods keep the one pickle. Both changes leave the rows unchanged: the batch digests match the base on every repeat."
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,20 +72,20 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 2211.4
-  value: 3731.9
+  baseline: 2119.6
+  value: 3342.7
   conditions: 'reference row gemma4-26b-a4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
     workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 4a6c0a60420262c1da8de11b32277a0d1bc1581b, gain 1.6876 (+68.76%): the geometric mean of the speedups
+    repeats per side, base 4a6c0a60420262c1da8de11b32277a0d1bc1581b, gain 1.5770 (+57.70%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 76.0/58.7, 63.5. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 18.4/17.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.04. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.55/0.59 by process tree, -/- by cgroup.'
+    head''s warm-up launch: whole sample 75.8/59.2, 64.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 17.3/16.6. The head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.58/0.60 by process tree, -/- by cgroup.'
   points:
   - label: whole sample
-    baseline: 2211.4
-    value: 3731.9
+    baseline: 2119.6
+    value: 3342.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -161,9 +161,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/runs/gemma-dp-9def910d/result.json", "competition/runs/gemma-dp-fc92e201/result.json"]       # paths with logs, traces or profiles
+artifacts: ["competition/runs/gemma-dp-27841d79/result.json", "competition/runs/gemma-cold-measure/base.txt", "competition/runs/gemma-cold-measure/head.txt", "competition/runs/gemma-dp-9def910d/result.json", "competition/runs/gemma-dp-fc92e201/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The result block is the kit's full run of commit 9def910d on a Modal CPU container with 24 CPUs (16 pinned by the row) and no GPU, with an unmodified kit: gain 1.688, all checks ok. The submitted code is a1d38b2e. It changes only how the map's registry releases an entry (each wrapper releases its own token), and it adds one test and one doc sentence. An earlier full run of fc92e201, the filter skip alone, gave 1.191 (2,529.6 to 3,013.8 rows/s). Both result.json files are in artifacts. The base rate depends on the host: 2,211.4 and 2,529.6 rows/s in two containers of the same size. run.hardware is empty: this row runs on CPUs only, the container had no GPU, and the field takes only GPU types. run.minutes is empty: the cold measure from an empty scratch root and HF cache was not timed yet. The commits after a1d38b2e on this branch change only this manifest, SUBMISSION.md and run records."           # free form: anything else the judges should know
+notes: "The result block is the kit's full run of the submitted code, 27841d79, on a Modal CPU container with 24 CPUs (16 pinned by the row) and no GPU, with an unmodified kit: gain 1.577, all checks ok. Two cold measure jobs ran in other containers at the same time as this run's first launches, and its first base launch was the slowest (1789.3 rows/s). Two earlier full runs, same row and base, same container size: 9def910d gave 1.688 (2,211.4 to 3,731.9 rows/s), and fc92e201, the filter skip alone, gave 1.191 (2,529.6 to 3,013.8). Since 9def910d the code changes only how the map's registry releases an entry. The head's launches gave 3,278.6 to 3,807.2 rows/s in the 9def910d run and 3,332.9 to 3,698.5 in this one, so the base rate and the gain depend on the host. run.command from an empty scratch root and HF cache, with no token: 110 s on the base and 119 s on 27841d79, about 60 s for a second launch; both commits gave the same batch_digests_sha256 in all four launches (competition/runs/gemma-cold-measure/). run.hardware is empty: this row runs on CPUs only, the container had no GPU, and the field takes only GPU types. The commits after 27841d79 on this branch change only this manifest, SUBMISSION.md and run records."           # free form: anything else the judges should know
 limitations: "Measured on one row only, gemma4-26b-a4b-data-processing-cpu16, in Modal CPU containers: no other model's row, no tokenization row and no other host. The filter skip helps only where a map leaves no rejection row and the columns let the check decide; with a rejection row, a null mask row, nested ids, a non-integer list column or another filter field (GRPO's prompt), the filter runs as before. The inherited callable needs a pool that forks, the Linux default; under spawn or forkserver the callable is pickled once per map, as before, and a pool pinned to spawn while the default context forks raises at its first task. A forked worker keeps one copy of the map callable for every shard it maps, so a map callable must hold no state that one row writes and a later row reads; we read every map callable in Halo and none does."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

@@ -31,19 +31,18 @@ Both changes leave the rows unchanged: the batch digests match the base on every
 
 ## Result
 
-2,211.4 input rows/s on the base and 3,731.9 with the change, over the whole pinned text sample: a gain of 1.688
-(+68.76%). CPU only, 16 map workers pinned to CPUs 0-15 in a Modal container with 24 CPUs and no GPU, one cold run of
+2,119.6 input rows/s on the base and 3,342.7 with the change, over the whole pinned text sample: a gain of 1.577
+(+57.70%). CPU only, 16 map workers pinned to CPUs 0-15 in a Modal container with 24 CPUs and no GPU, one cold run of
 the whole sample per launch, 3 interleaved repeats per side after one discarded warm-up launch, kit unmodified, every
-check ok on every repeat. The median launch took 76.0 s on the base and 58.7 s with the change.
+check ok on every repeat. The median launch took 75.8 s on the base and 59.2 s with the change.
 
 | Point | Rows/s, base | Rows/s, with the change |
 |---|---|---|
-| whole sample | 2211.4 | 3731.9 |
+| whole sample | 2119.6 | 3342.7 |
 
-The run measured commit 9def910d. The submitted code, a1d38b2e, changes only how the map's registry releases an
-entry, and adds a test and a doc sentence. An earlier full run of the filter skip alone (fc92e201) gave 1.191,
-2,529.6 to 3,013.8 rows/s. The base rate depends on the host: 2,211.4 and 2,529.6 rows/s in two containers of the
-same size.
+The run measured the submitted code, 27841d79. Two earlier full runs of the same row gave 1.688 at 9def910d (2,211.4
+to 3,731.9 rows/s), whose code differs only in how the map's registry releases an entry, and 1.191 for the filter
+skip alone at fc92e201 (2,529.6 to 3,013.8). The base rate and the gain depend on the host.
 
 ## How to reproduce
 
@@ -51,8 +50,9 @@ same size.
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16
 ```
 
-CPU only: the row pins 16 CPUs and needs no GPU. The time from an empty scratch root and HF cache was not measured
-yet.
+CPU only: the row pins 16 CPUs and needs no GPU. From an empty scratch root and HF cache, with no token, it took 110 s
+on the base and 119 s with the change, and a second launch about 60 s. Both commits gave the same batch digests in all
+four launches.
 
 ## What it builds on
 
