@@ -278,7 +278,9 @@ width of `input_ids` (`int32`).
 A map's callable reaches its workers without a pickle per worker task (`_MapWorkerCallable`,
 `halo/data/pipeline/coordinated_map.py`). A forked worker takes it from the memory it inherited, and under another
 start method it is pickled once per map. A captured tokenizer is what makes this matter: Gemma 4's row processor
-pickles to 25.5 MiB in 5.6 s, and each worker takes 1.7 s to rebuild it.
+pickles to 25.5 MiB in 5.6 s, and each worker takes 1.7 s to rebuild it. A forked worker keeps that one copy for every
+shard it maps, so a map callable holds no state that one row writes and a later row reads; a cache whose entries do
+not change a row, such as the chat-template probes, is fine.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

@@ -91,10 +91,24 @@ def test_the_registration_lives_as_long_as_its_wrapper():
     new = coordinated_map_module._MapWorkerCallable(second, None, "key-reused")
     del old
     gc.collect()
-    assert registry["key-reused"] is second
+    assert coordinated_map_module._load_map_callable(None, "key-reused") is second
     del new
     gc.collect()
     assert "key-reused" not in registry
+
+
+@pytest.mark.skipif(not _FORKS, reason="the map's pool does not fork here")
+def test_an_older_wrapper_of_the_same_function_keeps_the_newer_registration():
+    """A retry wraps the identical module-level function under the same key, while the failed map's wrapper still
+    waits for collection: collecting it leaves the retry's registration in place."""
+    old = coordinated_map_module._MapWorkerCallable(_rows, None, "key-retried")
+    new = coordinated_map_module._MapWorkerCallable(_rows, None, "key-retried")
+    del old
+    gc.collect()
+    assert coordinated_map_module._load_map_callable(None, "key-retried") is _rows
+    del new
+    gc.collect()
+    assert "key-retried" not in coordinated_map_module._forked_map_callables
 
 
 if __name__ == "__main__":

@@ -57,8 +57,9 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-# The callables of the multi-worker maps in flight, by cache key: a forked worker takes its callable from here.
-_forked_map_callables: dict[str, Callable] = {}
+# The callables of the multi-worker maps in flight, by cache key, each with its wrapper's token: a forked worker
+# takes its callable from here.
+_forked_map_callables: dict[str, tuple[object, Callable]] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -152,12 +153,15 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 def _forks_map_workers() -> bool:
     """Whether a pool started now forks its workers, so they hold a copy of this process's memory."""
+    # The context ``Dataset.map`` starts its pool on (``multiprocess.Pool``); a map pinned to spawn raises at its
+    # first task in ``_load_map_callable``.
     method = multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]
     return method == "fork"
 
 
-def _release_forked_map_callable(cache_key: str, fn: Callable) -> None:
-    if _forked_map_callables.get(cache_key) is fn:
+def _release_forked_map_callable(cache_key: str, token: object) -> None:
+    entry = _forked_map_callables.get(cache_key)
+    if entry is not None and entry[0] is token:
         del _forked_map_callables[cache_key]
 
 
@@ -166,14 +170,14 @@ def _load_map_callable(payload: bytes | None, cache_key: str) -> Callable:
     the one its parent registered under ``cache_key``. Raises where a worker forked before the registration."""
     if payload is not None:
         return ForkingPickler.loads(payload)
-    fn = _forked_map_callables.get(cache_key)
-    if fn is None:
+    entry = _forked_map_callables.get(cache_key)
+    if entry is None:
         raise RuntimeError(
             f"A map worker holds no callable for {cache_key!r}: it was forked before the map registered it, so it "
             "cannot inherit it. Start the map's pool after the map builds its callable, or set the multiprocess "
             "start method to spawn, which pickles the callable instead."
         )
-    return fn
+    return entry[1]
 
 
 class _MapWorkerCallable:
@@ -188,8 +192,10 @@ class _MapWorkerCallable:
         self._payload: bytes | None = None
         self._inherited = _forks_map_workers()
         if self._inherited:
-            _forked_map_callables[cache_key] = self._fn
-            weakref.finalize(self, _release_forked_map_callable, cache_key, self._fn)
+            # Its own token, not the callable: two wrappers of one module-level function hold the same object.
+            token = object()
+            _forked_map_callables[cache_key] = (token, self._fn)
+            weakref.finalize(self, _release_forked_map_callable, cache_key, token)
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
