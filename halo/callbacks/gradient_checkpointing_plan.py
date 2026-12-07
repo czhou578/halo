@@ -19,7 +19,7 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
-from halo.models.gradient_checkpointing import first_pass_keeps, in_backward_pass
+from halo.models.gradient_checkpointing import get_first_pass_keeps, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
@@ -315,14 +315,14 @@ def build_plan_context(
 def kept_bytes_per_layer(model) -> tuple[int, ...]:
     """Per plan layer, the bytes per token the registered first-pass keeps hold for one checkpointed call; empty
     without one."""
-    keeps = first_pass_keeps()
+    keeps = get_first_pass_keeps()
     if not keeps:
         return ()
     return tuple(sum(keep.bytes_per_token(layer) for keep in keeps) for layer in plan_layers(model))
 
 
-def set_first_pass_keeps(enabled: bool) -> None:
-    for keep in first_pass_keeps():
+def apply_first_pass_keeps(enabled: bool) -> None:
+    for keep in get_first_pass_keeps():
         keep.set_enabled(enabled)
 
 
@@ -375,7 +375,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.keep_allowed = keep_allowed
         # Off until the plan prices them: the measured step runs without them, and so does the step before it.
         if context.kept_bytes_per_token:
-            set_first_pass_keeps(False)
+            apply_first_pass_keeps(False)
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
@@ -434,7 +434,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
         if self.context.kept_bytes_per_token:
-            set_first_pass_keeps(choice.keeps_first_pass)
+            apply_first_pass_keeps(choice.keeps_first_pass)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30

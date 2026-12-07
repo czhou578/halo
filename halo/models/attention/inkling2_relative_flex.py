@@ -21,10 +21,11 @@ from halo.models.gradient_checkpointing import (
     FirstPassKeep,
     RecomputeScope,
     active_recompute_scope,
-    first_pass_keeps,
+    get_first_pass_keeps,
     register_first_pass_keep,
     unregister_first_pass_keep,
 )
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ def _flex(query, key, value, position_bias, block_mask: BlockMask, scaling: floa
     return out, aux.lse
 
 
-def saves_attention_under_checkpoint() -> bool:
+def is_attention_saved_under_checkpoint() -> bool:
     return env_flag(SAVE_ATTENTION_UNDER_CHECKPOINT_ENV, False)
 
 
@@ -179,9 +180,11 @@ def _set_keeps_attention(enabled: bool) -> None:
 
 
 def _log_once(key: str, message: str, level: int = logging.INFO) -> None:
+    """Notes ``key`` on every rank, so each rank's checks can read it, and logs its line once on global rank 0."""
     if key not in _KeepState.logged:
         _KeepState.logged.add(key)
-        logger.log(level, f"{SAVE_ATTENTION_UNDER_CHECKPOINT_ENV}: {message}")
+        if is_global_main_process():
+            logger.log(level, f"{SAVE_ATTENTION_UNDER_CHECKPOINT_ENV}: {message}")
 
 
 def _kept_bytes_per_token(layer: torch.nn.Module) -> int:
@@ -482,8 +485,8 @@ def inkling2_relative_flex_attention(
 def register_inkling2_relative_flex() -> str:
     """Also registers the attention keep when ``HALO_SAVE_ATTENTION_UNDER_CHECKPOINT`` is on, switched on at its first
     registration and left as the gradient-checkpointing plan sets it after that, and unregisters it when off."""
-    if saves_attention_under_checkpoint():
-        if ATTENTION_KEEP not in {keep.name for keep in first_pass_keeps()}:
+    if is_attention_saved_under_checkpoint():
+        if ATTENTION_KEEP not in {keep.name for keep in get_first_pass_keeps()}:
             register_first_pass_keep(_ATTENTION_FIRST_PASS_KEEP)
             _set_keeps_attention(True)
     else:

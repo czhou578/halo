@@ -286,7 +286,7 @@ def unregister_first_pass_keep(name: str) -> None:
     _first_pass_keeps.pop(name, None)
 
 
-def first_pass_keeps() -> tuple[FirstPassKeep, ...]:
+def get_first_pass_keeps() -> tuple[FirstPassKeep, ...]:
     return tuple(_first_pass_keeps.values())
 
 
