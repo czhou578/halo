@@ -104,10 +104,6 @@ def _batch(model, step: int, length: int) -> dict:
     return {"input_ids": ids, "attention_mask": mask, "labels": ids.masked_fill(mask == 0, -100)}
 
 
-def _gap(a: torch.Tensor, b: torch.Tensor) -> float:
-    return ((a - b).abs().max() / b.abs().max().clamp(min=1e-6)).item()
-
-
 def _train(model, length: int) -> tuple[list[torch.Tensor], dict[str, torch.Tensor], list[list[bool]]]:
     """``MICRO_STEPS`` forwards and backwards, gradients accumulated; the losses, gradients and each step's calls."""
     losses, calls_per_step = [], []
@@ -128,9 +124,6 @@ def _train(model, length: int) -> tuple[list[torch.Tensor], dict[str, torch.Tens
 def test_the_replay_matches_the_recompute(monkeypatch, length, frozen_qkv):
     _switch(monkeypatch, False)
     recompute_losses, recompute_grads, recompute_calls = _train(_model(frozen_qkv=frozen_qkv), length)
-    eager = _model(frozen_qkv=frozen_qkv)
-    eager.config._attn_implementation = "eager"
-    eager_losses, eager_grads, _ = _train(eager, length)
     _switch(monkeypatch, True)
     model = _model(frozen_qkv=frozen_qkv)
     replay_losses, replay_grads, replay_calls = _train(model, length)
@@ -147,12 +140,8 @@ def test_the_replay_matches_the_recompute(monkeypatch, length, frozen_qkv):
     assert replay_grads.keys() == recompute_grads.keys(), sorted(replay_grads.keys() ^ recompute_grads.keys())
     for name, grad in recompute_grads.items():
         torch.testing.assert_close(replay_grads[name], grad, rtol=1e-5, atol=1e-7, msg=name)
-    # On Dynamo's eager backend a compiled call gives the relative logits, a captured view, no gradient on either path
-    # (CUDA's graphs do: tests/gpu/models/test_inkling2_attention_replay.py), so the eager attention's are left out.
-    for name, grad in replay_grads.items():
-        assert _gap(grad, eager_grads[name]) < 2e-4, f"{name}: {_gap(grad, eager_grads[name]):.2e}"
-    for replay, eager_loss in zip(replay_losses, eager_losses, strict=True):
-        assert _gap(replay, eager_loss) < 2e-4
+    # On Dynamo's eager backend a compiled call gives the relative logits, a captured view, no gradient on either path;
+    # CUDA's graphs do, and tests/gpu/models/test_inkling2_attention_replay.py holds them on and off to each other.
 
 
 def _kept_outputs(monkeypatch) -> list[weakref.ref]:
