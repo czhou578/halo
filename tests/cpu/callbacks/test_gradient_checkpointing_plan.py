@@ -1212,12 +1212,11 @@ def test_the_first_pass_keeps_ride_on_the_policy_and_stay_off_where_they_would_n
     assert kept_bytes(step, (1, 1, 3, 3, 3, 3, 1, 1), per_call, 2) == (1 + 3 + 3 + 1) * 20  # layers 0, 2, 4, 6
     assert kept_bytes(step, FLAT, (), 1) == 0
     assert kept_bytes(step, FLAT, per_call, CHECKPOINTING_OFF) == 0
-    # Every 4 fits at 160 without the keeps and needs 200 with them.
-    assert resolve_plan(step, FLAT, 160, kept_bytes_per_token=per_call) == PlanChoice(4, False, 160)
-    assert resolve_plan(step, FLAT, 200, kept_bytes_per_token=per_call) == PlanChoice(4, True, 200)
-    assert resolve_plan(step, FLAT, 200, kept_bytes_per_token=per_call, keep_allowed=False) == PlanChoice(
-        4, False, 160
-    )
+    # From a floor at every 4, every 4 fits at 160 without the keeps and needs 200 with them.
+    every_4 = candidate_policies(LAYERS).index(4)
+    assert resolve_plan(step, FLAT, 160, every_4, per_call) == PlanChoice(4, False, 160)
+    assert resolve_plan(step, FLAT, 200, every_4, per_call) == PlanChoice(4, True, 200)
+    assert resolve_plan(step, FLAT, 200, every_4, per_call, keep_allowed=False) == PlanChoice(4, False, 160)
     # Full checkpointing over budget (its prediction is the measured 100) keeps nothing; with room it keeps all.
     assert resolve_plan(step, FLAT, 99, kept_bytes_per_token=per_call) == PlanChoice(1, False, 100)
     assert resolve_plan(step, FLAT, 260, floor_index=5, kept_bytes_per_token=per_call) == PlanChoice(1, True, 260)
