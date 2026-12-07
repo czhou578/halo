@@ -137,7 +137,7 @@ def test_the_replay_matches_the_recompute(monkeypatch, length, frozen_qkv):
     )
     for recompute, replay in zip(recompute_losses, replay_losses, strict=True):
         torch.testing.assert_close(replay, recompute, rtol=1e-6, atol=0)
-    assert replay_grads.keys() == recompute_grads.keys()
+    assert replay_grads.keys() == recompute_grads.keys(), sorted(replay_grads.keys() ^ recompute_grads.keys())
     for name, grad in recompute_grads.items():
         torch.testing.assert_close(replay_grads[name], grad, rtol=1e-5, atol=1e-7, msg=name)
     assert any("self_attn.relative_position_bias" in name for name in replay_grads), "premise: the bias trains"
