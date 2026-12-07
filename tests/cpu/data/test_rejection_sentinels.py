@@ -6,6 +6,7 @@
 import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, concatenate_datasets
+from datasets.table import InMemoryTable
 
 import halo.data.pipeline.coordinated_map as coordinated_map_module
 import halo.data.preprocessed.tokenization as tokenization_module
@@ -411,6 +412,37 @@ def test_the_column_read_agrees_with_the_row_predicate(rows, chunks):
     assert is_free_of_rejected_rows(dataset) == all(is_valid_example(row) for row in dataset)
 
 
+def _sliced(input_ids: list, attention_mask: list, start: int) -> Dataset:
+    return Dataset(InMemoryTable(pa.table({"input_ids": input_ids, "attention_mask": attention_mask}).slice(start)))
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Dataset.from_list([build_rejection_row(_WordTokenizer()), _REAL, _REAL]).select([1, 2]),
+        lambda: _sliced([[1, 2], [3, 4], [5]], [[1, 1], [0, 0], [1]], 1),
+        lambda: _sliced([[1, 2], [3, 4], [5]], [[0, 0], [1, 1], [1]], 1),
+        lambda: concatenate_datasets(
+            [Dataset.from_list([build_rejection_row(_WordTokenizer()), _REAL]), Dataset.from_list([_REAL, _REAL])]
+        ).select(range(1, 4)),
+        lambda: Dataset(
+            InMemoryTable(
+                pa.table(
+                    {
+                        "input_ids": pa.array([[1, 2], [3]], pa.large_list(pa.int32())),
+                        "attention_mask": pa.array([[1, 1], [0]], pa.large_list(pa.int8())),
+                    }
+                )
+            )
+        ),
+    ],
+)
+def test_the_column_read_honours_slice_offsets_and_list_types(build):
+    """A chunk sliced at a nonzero offset reads only its own rows (``list_flatten``, not the raw ``values``)."""
+    dataset = build()
+    assert is_free_of_rejected_rows(dataset) == all(is_valid_example(row) for row in dataset)
+
+
 def test_the_column_read_cannot_tell_and_says_so():
     """False, so the caller runs the row filter: a field that is not an integer list, a missing field, or a table row
     an indices mapping leaves out. A contiguous select slices the table itself, so it reads only the kept rows."""
@@ -419,6 +451,8 @@ def test_the_column_read_cannot_tell_and_says_so():
     rows = Dataset.from_list([_REAL, build_rejection_row(_WordTokenizer()), _PADDED])
     assert not is_free_of_rejected_rows(rows.select([2, 0]))
     assert is_free_of_rejected_rows(rows.select([0]))
+    null_mask = Dataset(InMemoryTable(pa.table({"input_ids": [[1, 2], [3]], "attention_mask": [[1, 1], None]})))
+    assert all(is_valid_example(row) for row in null_mask) and not is_free_of_rejected_rows(null_mask)
 
 
 def test_the_column_read_covers_every_split():
@@ -453,8 +487,9 @@ def test_tokenize_dataset_runs_the_row_filter_only_on_a_rejection(monkeypatch):
     assert calls == [1]
     assert skipped["input_ids"] == filtered["input_ids"] and len(skipped) == len(texts)
 
-    monkeypatch.undo()
-    calls = _counting(tokenization_module, monkeypatch)
+    # Only the patched predicate goes back: undo() would also drop the isolated datasets cache.
+    monkeypatch.setattr(tokenization_module, "is_free_of_rejected_rows", is_free_of_rejected_rows)
+    calls.clear()
     kept = tokenize_dataset(Dataset.from_dict({"text": ["", *texts]}), _WordTokenizer(), config)
     assert calls == [1] and len(kept) == len(texts)
 
