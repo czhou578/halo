@@ -265,6 +265,10 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
+The filter that drops rejected rows runs only when the tokenized columns hold one. `is_free_of_rejected_rows` reads
+the `input_ids` lengths and the `attention_mask` values off the Arrow buffers. A corpus with no empty row and none
+over `--max_length` skips the filter's pass over every row.
+
 Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same

@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.data.conversation import TEXT_PART_TYPES
@@ -96,6 +99,51 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _is_integer_list(arrow_type: pa.DataType) -> bool:
+    return (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)) and pa.types.is_integer(
+        arrow_type.value_type
+    )
+
+
+def _every_row_holds_a_value(column: pa.ChunkedArray, *, nonzero: bool) -> bool:
+    """Whether each row of an integer list column is non-null and non-empty, and with ``nonzero`` holds a nonzero
+    value, read off each chunk's list lengths and flat values rather than a Python object per row."""
+    for chunk in column.chunks:
+        if len(chunk) == 0:
+            continue
+        if chunk.null_count:
+            return False
+        lengths = pc.list_value_length(chunk).to_numpy()
+        if lengths.min() == 0:
+            return False
+        if nonzero:
+            values = pc.not_equal(pc.list_flatten(chunk), 0).to_numpy(zero_copy_only=False)
+            starts = np.concatenate(([0], np.cumsum(lengths[:-1])))
+            if not np.logical_or.reduceat(values, starts).all():
+                return False
+    return True
+
+
+def is_free_of_rejected_rows(dataset: Dataset | DatasetDict, filter_field: str = "input_ids") -> bool:
+    """Whether :func:`is_valid_example` keeps every row, read off the Arrow columns in one vectorized pass, so a map
+    that rejected nothing skips the row filter. Covers every row of the underlying table, an indices mapping's
+    included; False where it cannot tell (a ``filter_field`` or ``attention_mask`` that is not an integer list)."""
+    if isinstance(dataset, DatasetDict):
+        return all(is_free_of_rejected_rows(split, filter_field) for split in dataset.values())
+    table = dataset.data
+    if filter_field not in table.column_names:
+        return False
+    checked = {filter_field: False, "attention_mask": True}
+    for name, nonzero in checked.items():
+        if name not in table.column_names:
+            continue
+        if not _is_integer_list(table.schema.field(name).type):
+            return False
+        if not _every_row_holds_a_value(table.column(name), nonzero=nonzero):
+            return False
+    return True
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

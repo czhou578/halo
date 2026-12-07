@@ -37,7 +37,12 @@ from halo.data.pipeline.map_column_types import (
     has_json_leaves,
     merge_retyped_columns,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import (
+    dataset_total_size,
+    is_free_of_rejected_rows,
+    is_valid_example,
+    report_rejected_rows,
+)
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -496,7 +501,9 @@ def coordinated_map_and_filter(
     cache_key_extras: dict | None = None,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: :func:`coordinated_map`, given ``map_kwargs`` too, then a filter dropping the rejection rows."""
+    """COLLECTIVE: :func:`coordinated_map`, given ``map_kwargs`` too, then a filter dropping the rejection rows. The
+    filter runs only when the columns show one (:func:`is_free_of_rejected_rows`); every rank reads the same mapped
+    rows, so every rank takes the same branch."""
     original_size = dataset_total_size(dataset)
 
     processed = coordinated_map(
@@ -509,12 +516,15 @@ def coordinated_map_and_filter(
         **map_kwargs,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
-    )
+    if is_free_of_rejected_rows(processed, filter_field):
+        filtered = processed
+    else:
+        filtered = coordinated_filter(
+            processed,
+            functools.partial(is_valid_example, filter_field=filter_field),
+            desc=f"filtering rejected {filter_field}",
+            num_proc=num_proc,
+        )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
     return filtered

@@ -5,11 +5,18 @@
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict, concatenate_datasets
 
+import halo.data.pipeline.coordinated_map as coordinated_map_module
+import halo.data.preprocessed.tokenization as tokenization_module
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation, build_rejection_row, is_valid_example
+from halo.data.pipeline.rejected_rows import (
+    blank_conversation,
+    build_rejection_row,
+    is_free_of_rejected_rows,
+    is_valid_example,
+)
 from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
@@ -377,6 +384,95 @@ def test_tokenize_vlm_dataset_survives_all_rejected_writer_batch():
         assert row["pixel_values"] is None  # text-only rows keep nullable vision columns
     # The pinned schema decides the Arrow types; batch inference would call pixel_values null here.
     assert not pa.types.is_null(tokenized.data.schema.field("pixel_values").type)
+
+
+_REAL = {"input_ids": [3, 4, 5], "attention_mask": [1, 1, 1]}
+_PADDED = {"input_ids": [3, 4, 0], "attention_mask": [1, 1, 0]}
+
+
+@pytest.mark.parametrize(
+    ("rows", "chunks"),
+    [
+        ([_REAL, _PADDED, {"input_ids": [9], "attention_mask": [1]}], 1),
+        ([_REAL, build_rejection_row(_WordTokenizer())], 1),
+        ([_REAL, {"input_ids": [], "attention_mask": []}], 1),
+        ([_REAL, {"input_ids": [3, 4], "attention_mask": [0, 0]}], 1),
+        ([_REAL, _PADDED, _REAL, build_rejection_row(_WordTokenizer())], 2),
+        ([_REAL, _PADDED, _REAL, _REAL], 2),
+        ([{"input_ids": [3]}, {"input_ids": [4, 5]}], 1),
+        ([{"input_ids": [3]}, {"input_ids": []}], 1),
+    ],
+)
+def test_the_column_read_agrees_with_the_row_predicate(rows, chunks):
+    """Over chunked tables too: each chunk's list lengths and flat values, never a Python row."""
+    size = len(rows) // chunks
+    dataset = concatenate_datasets([Dataset.from_list(rows[i : i + size]) for i in range(0, len(rows), size)])
+    assert dataset.data.column("input_ids").num_chunks == chunks
+    assert is_free_of_rejected_rows(dataset) == all(is_valid_example(row) for row in dataset)
+
+
+def test_the_column_read_cannot_tell_and_says_so():
+    """False, so the caller runs the row filter: a field that is not an integer list, a missing field, or a table row
+    an indices mapping leaves out. A contiguous select slices the table itself, so it reads only the kept rows."""
+    assert not is_free_of_rejected_rows(Dataset.from_dict({"prompt": ["a", "b"]}), "prompt")
+    assert not is_free_of_rejected_rows(Dataset.from_dict({"text": ["a"]}))
+    rows = Dataset.from_list([_REAL, build_rejection_row(_WordTokenizer()), _PADDED])
+    assert not is_free_of_rejected_rows(rows.select([2, 0]))
+    assert is_free_of_rejected_rows(rows.select([0]))
+
+
+def test_the_column_read_covers_every_split():
+    rows = Dataset.from_list([_REAL])
+    assert is_free_of_rejected_rows(DatasetDict({"train": rows, "test": rows}))
+    rejected = Dataset.from_list([_REAL, build_rejection_row(_WordTokenizer())])
+    assert not is_free_of_rejected_rows(DatasetDict({"train": rows, "test": rejected}))
+
+
+def _counting(module, monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real = module.coordinated_filter
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "coordinated_filter", counted)
+    return calls
+
+
+def test_tokenize_dataset_runs_the_row_filter_only_on_a_rejection(monkeypatch):
+    """No rejection row: no filter pass, and the rows the filter would have kept, in order. One: the filter runs."""
+    calls = _counting(tokenization_module, monkeypatch)
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    texts = [" ".join(["w"] * n) for n in range(1, 9)]
+
+    skipped = tokenize_dataset(Dataset.from_dict({"text": texts}), _WordTokenizer(), config)
+    assert calls == []
+    monkeypatch.setattr(tokenization_module, "is_free_of_rejected_rows", lambda dataset: False)
+    filtered = tokenize_dataset(Dataset.from_dict({"text": texts}), _WordTokenizer(), config)
+    assert calls == [1]
+    assert skipped["input_ids"] == filtered["input_ids"] and len(skipped) == len(texts)
+
+    monkeypatch.undo()
+    calls = _counting(tokenization_module, monkeypatch)
+    kept = tokenize_dataset(Dataset.from_dict({"text": ["", *texts]}), _WordTokenizer(), config)
+    assert calls == [1] and len(kept) == len(texts)
+
+
+def test_map_and_filter_runs_the_row_filter_only_on_a_rejection(monkeypatch):
+    calls = _counting(coordinated_map_module, monkeypatch)
+    tokenizer = _WordTokenizer()
+    processor = build_chat_row_processor(
+        tokenizer, max_length=8, conversation_field="messages", eos_token_ids=resolve_eos_token_ids(tokenizer)
+    )
+
+    clean = _chat_dataset(num_over_length=0, num_valid=6, over_words=32, valid_words=4)
+    result = coordinated_map_and_filter(clean, processor, remove_columns=["messages"], desc="clean", num_proc=1)
+    assert calls == [] and len(result) == 6
+
+    mixed = _chat_dataset(num_over_length=2, num_valid=6, over_words=32, valid_words=4)
+    result = coordinated_map_and_filter(mixed, processor, remove_columns=["messages"], desc="mixed", num_proc=1)
+    assert calls == [1] and len(result) == 6
 
 
 if __name__ == "__main__":
