@@ -149,7 +149,9 @@ def is_checkpointed(index: int, every_n_layers: int) -> bool:
 def predict_peak(step: StepMemory, layer_passes: Sequence[int], every_n_layers: int) -> int:
     """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more per call through
     the forward and the backward, once per pass for a looped layer, and with no layer checkpointed the backward loses
-    its recompute; the optimizer phase, after the activations are freed, is the same under every policy."""
+    its recompute; the optimizer phase, after the activations are freed, is the same under every policy. A first-pass
+    result a checkpointed layer keeps for its recompute (``HALO_SAVE_ATTENTION_UNDER_CHECKPOINT``) is in the measured
+    peaks and out of ``layer_recompute_bytes``, and an unchecked layer keeps none, so the same difference prices it."""
     checkpointed = checkpointed_layer_count(len(layer_passes), every_n_layers)
     unchecked_calls = sum(
         passes for index, passes in enumerate(layer_passes) if not is_checkpointed(index, every_n_layers)
