@@ -39,8 +39,9 @@ LENGTHS = (48, 150)
 
 @pytest.fixture(autouse=True)
 def patched_family(monkeypatch):
-    # Restored after each test, so no other test's checkpoints run in a scope.
-    monkeypatch.setattr(gradient_checkpointing, "_scope_every_checkpoint", False)
+    # Restored after each test, so no other test's layers keep or run in a scope.
+    monkeypatch.setattr(gradient_checkpointing, "_first_pass_keeps", {})
+    monkeypatch.setattr(kernel._KeepState, "enabled", False)
     apply_inkling2_patches()
     register_inkling2_relative_flex()
 
@@ -58,6 +59,7 @@ def _switch(monkeypatch, on: bool) -> None:
     else:
         monkeypatch.delenv(SAVE_ATTENTION_UNDER_CHECKPOINT_ENV, raising=False)
     register_inkling2_relative_flex()
+    assert kernel._KeepState.enabled is on
 
 
 @contextlib.contextmanager
@@ -176,29 +178,112 @@ def test_every_kept_tensor_is_freed_by_its_backward(monkeypatch):
             assert all(ref() is None for ref in refs), "a kept output outlived its backward"
 
 
-def test_a_kept_call_holds_none_of_its_inputs(monkeypatch):
-    """The first pass's query, key, value and relative logits go with its layer; the call keeps its output and LSE."""
-    _switch(monkeypatch, True)
-    torch.manual_seed(0)
+def _call_inputs(requires_grad: bool) -> tuple[torch.Tensor, ...]:
+    """One unpadded call's query, key, value, relative logits (transposed, as the patch emits them) and sinks."""
+    generator = torch.Generator().manual_seed(0)
     batch, heads, kv_heads, length, dim, extent = 1, 4, 2, 150, 32, 16
-    query = torch.randn(batch, heads, length, dim)
-    key, value = (torch.randn(batch, kv_heads, length, dim) for _ in range(2))
-    position_bias = torch.randn(batch, length, heads, extent).transpose(1, 2)
-    sinks = torch.randn(batch, heads, length, 1)
-    inputs = (query, key, value, position_bias)
-    before = [torch._C._storage_Use_Count(t.untyped_storage()._cdata) for t in inputs]
-    scope = RecomputeScope()
+    tensors = (
+        torch.randn(batch, heads, length, dim, generator=generator),
+        torch.randn(batch, kv_heads, length, dim, generator=generator),
+        torch.randn(batch, kv_heads, length, dim, generator=generator),
+        torch.randn(batch, length, heads, extent, generator=generator),
+        torch.randn(batch, heads, length, 1, generator=generator),
+    )
+    return tuple(t.requires_grad_(requires_grad) for t in tensors)
+
+
+def _attend(owner, tensors):
+    """The layer's side of a call: its tensors computed from the leaves, as a recompute recomputes them."""
+    query, key, value, bias, sinks = (t * 1 for t in tensors)
+    out, _ = kernel.inkling2_relative_flex_attention(
+        owner, query, key, value, None, 0.125, position_bias=bias.transpose(1, 2), sinks=sinks
+    )
+    return out
+
+
+def test_a_kept_call_holds_none_of_its_inputs_and_its_replay_runs_no_view_backward(monkeypatch):
+    """The first pass's query, key, value and relative logits go with its layer; the call keeps its output and LSE.
+    The replay's gradients are the recompute's, and reading the relative logits' gradient at its edge runs no
+    backward of the view rebuilt on their base."""
+    _switch(monkeypatch, True)
     owner = torch.nn.Module()
     calls: list = []
-    with kernel_on_cpu(calls), torch.no_grad(), scope:
-        kernel.inkling2_relative_flex_attention(
-            owner, *inputs[:3], None, 0.125, position_bias=position_bias, sinks=sinks
-        )
-    gc.collect()
-    kept = next(iter(scope._slots.values()))[0][kernel._KEPT]
-    assert kept.out.shape == (batch, heads, length, dim)
-    after = [torch._C._storage_Use_Count(t.untyped_storage()._cdata) for t in inputs]
-    assert after == before, "the kept graph holds an input's memory"
+    with kernel_on_cpu(calls):
+        reference = _call_inputs(True)
+        _attend(owner, reference).square().sum().backward()
+
+        first = tuple(t.detach() for t in _call_inputs(False))
+        scope = RecomputeScope()
+        with torch.no_grad(), scope:
+            query, key, value, bias, sinks = (t * 1 for t in first)
+            inputs = (query, key, value, bias.transpose(1, 2))
+            before = [torch._C._storage_Use_Count(t.untyped_storage()._cdata) for t in inputs]
+            kernel.inkling2_relative_flex_attention(
+                owner, query, key, value, None, 0.125, position_bias=inputs[3], sinks=sinks
+            )
+            gc.collect()
+            after = [torch._C._storage_Use_Count(t.untyped_storage()._cdata) for t in inputs]
+        assert after == before, "the kept graph holds an input's memory"
+        kept = next(iter(scope._slots.values()))[0][kernel._KEPT]
+        assert kept.out.shape == (1, 4, 150, 32)
+        view_backwards: list = []
+        kept.edges[3].node.register_prehook(lambda grads: view_backwards.append(1))
+
+        replayed = _call_inputs(True)
+        with scope:
+            out = _attend(owner, replayed)
+        out.square().sum().backward()
+    assert calls == [True, True], "the reference and the first pass run the kernel; the replay runs none"
+    assert not view_backwards
+    for name, ref, rep in zip(
+        ("query", "key", "value", "sinks"), reference[:3] + reference[4:], replayed[:3] + replayed[4:], strict=False
+    ):
+        torch.testing.assert_close(rep.grad, ref.grad, rtol=1e-6, atol=1e-7, msg=name)
+
+
+def test_an_in_place_write_to_a_bound_input_raises(monkeypatch):
+    """Saved-tensor hooks skip autograd's version check, so the kept call checks it itself."""
+    _switch(monkeypatch, True)
+    owner = torch.nn.Module()
+    bound: list = []
+    bind = kernel._DeferredInputs.bind
+    monkeypatch.setattr(
+        kernel._DeferredInputs, "bind", lambda self, tensors: (bound.extend(tensors), bind(self, tensors))
+    )
+    with kernel_on_cpu([]):
+        scope = RecomputeScope()
+        with torch.no_grad(), scope:
+            _attend(owner, _call_inputs(False))
+        with scope:
+            out = _attend(owner, _call_inputs(True))
+        with torch.no_grad():
+            bound[0].add_(1.0)
+        with pytest.raises(RuntimeError, match="modified in place"):
+            out.square().sum().backward()
+
+
+def test_a_second_backward_through_a_kept_graph_names_retain_graph(monkeypatch):
+    _switch(monkeypatch, True)
+    model = _model()
+    with kernel_on_cpu([]):
+        loss = model(**_batch(model, 0, 150), use_cache=False).loss
+        loss.backward(retain_graph=True)
+        with pytest.raises(RuntimeError, match="retain_graph=True"):
+            loss.backward()
+
+
+def test_a_layer_off_the_kernel_keeps_nothing_and_runs_unscoped(monkeypatch):
+    """Only an ``inkling2_relative_flex`` attention layer keeps, so only its checkpoint takes a recompute scope."""
+    _switch(monkeypatch, True)
+    model = _model()
+    model.config._attn_implementation = "eager"
+    for layer in plan_layers(model):
+        assert kernel._kept_bytes_per_token(layer) == 0
+    model(**_batch(model, 0, 150), use_cache=False).loss.backward()
+    assert not any(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in plan_layers(model))
+    flex = _model()
+    attention = plan_layers(flex)[0].self_attn
+    assert kernel._kept_bytes_per_token(plan_layers(flex)[0]) == attention.num_heads * (attention.head_dim * 4 + 4)
 
 
 def test_switch_off_runs_the_old_path(monkeypatch):
@@ -250,3 +335,7 @@ def test_a_warmed_model_compiles_nothing_with_the_switch_on(monkeypatch):
                     calls.clear()
                     model(**_batch(model, step, length), use_cache=False).loss.backward()
                     assert calls == [True] * _layer_calls(model)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

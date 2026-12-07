@@ -67,6 +67,9 @@ class PlanContext:
     ep_group_size: int
     plans_unpacked_rows: bool = False
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    # Per plan layer, the bytes per token one checkpointed call keeps for its recompute while the run's first-pass
+    # keeps are on (``halo.models.gradient_checkpointing.FirstPassKeep``); empty without a registered keep.
+    kept_bytes_per_token: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,8 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    # Whether the checkpointed layers keep first-pass results for their recompute.
+    keeps_first_pass: bool = False
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -149,9 +154,8 @@ def is_checkpointed(index: int, every_n_layers: int) -> bool:
 def predict_peak(step: StepMemory, layer_passes: Sequence[int], every_n_layers: int) -> int:
     """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more per call through
     the forward and the backward, once per pass for a looped layer, and with no layer checkpointed the backward loses
-    its recompute; the optimizer phase, after the activations are freed, is the same under every policy. A first-pass
-    result a checkpointed layer keeps for its recompute (``HALO_SAVE_ATTENTION_UNDER_CHECKPOINT``) is in the measured
-    peaks and out of ``layer_recompute_bytes``, and an unchecked layer keeps none, so the same difference prices it."""
+    its recompute; the optimizer phase, after the activations are freed, is the same under every policy. The step is
+    measured with every first-pass keep off; :func:`kept_bytes` prices one."""
     checkpointed = checkpointed_layer_count(len(layer_passes), every_n_layers)
     unchecked_calls = sum(
         passes for index, passes in enumerate(layer_passes) if not is_checkpointed(index, every_n_layers)
@@ -160,6 +164,48 @@ def predict_peak(step: StepMemory, layer_passes: Sequence[int], every_n_layers: 
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
+
+
+def kept_bytes(
+    step: StepMemory, layer_passes: Sequence[int], kept_bytes_per_token: Sequence[int], every_n_layers: int
+) -> int:
+    """What the first-pass keeps hold over a forward under ``every_n_layers``: each checkpointed call keeps its bytes
+    per token for every token of the micro-batch until its layer's backward, so all of them at the head phase. Added
+    to every phase of :func:`predict_peak`, as the backward starts with all of them held."""
+    if not kept_bytes_per_token:
+        return 0
+    per_token = sum(
+        passes * per_call
+        for index, (passes, per_call) in enumerate(zip(layer_passes, kept_bytes_per_token, strict=True))
+        if is_checkpointed(index, every_n_layers)
+    )
+    return per_token * step.layer_input_tokens
+
+
+@dataclass(frozen=True)
+class PlanChoice:
+    every_n_layers: int
+    keeps_first_pass: bool
+    predicted_peak: int
+
+
+def resolve_plan(
+    step: StepMemory,
+    layer_passes: Sequence[int],
+    budget_bytes: int,
+    floor_index: int = 0,
+    kept_bytes_per_token: Sequence[int] = (),
+    keep_allowed: bool = True,
+) -> PlanChoice:
+    """:func:`resolve_policy`'s policy, with the first-pass keeps on where its prediction with them fits too. The keeps
+    never move the policy: they ride on the one the budget picks without them, and stay off where they would not fit,
+    full checkpointing over budget above all."""
+    every_n, predicted = resolve_policy(step, layer_passes, budget_bytes, floor_index)
+    if keep_allowed and any(kept_bytes_per_token) and every_n != CHECKPOINTING_OFF:
+        with_keep = predicted + kept_bytes(step, layer_passes, kept_bytes_per_token, every_n)
+        if with_keep <= budget_bytes:
+            return PlanChoice(every_n, True, with_keep)
+    return PlanChoice(every_n, False, predicted)
 
 
 def candidate_policies(num_layers: int) -> list[int]:

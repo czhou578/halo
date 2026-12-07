@@ -39,24 +39,28 @@ from halo.configs.script_arguments import CommonScriptArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
 from halo.entrypoints.script import ScriptContext, configure_balancing_and_build_callbacks
+from halo.models import gradient_checkpointing
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import FirstPassKeep, enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
     GradientCheckpointingPlan,
+    PlanChoice,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
     is_largest_micro_batch,
+    kept_bytes,
     plan_budget_bytes,
     plan_layers,
     predict_peak,
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
+    resolve_plan,
     resolve_policy,
 )
 from halo.models.introspection.loops import layer_passes
@@ -1196,6 +1200,55 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_the_first_pass_keeps_ride_on_the_policy_and_stay_off_where_they_would_not_fit():
+    """The keeps never move the policy the budget picks; they are on only where the prediction with them fits, so full
+    checkpointing over budget runs without them."""
+    step = _memory(layer_input_tokens=10)
+    per_call = (2,) * LAYERS  # 2 bytes per token per checkpointed call: 20 bytes a call
+    assert kept_bytes(step, FLAT, per_call, 1) == 8 * 20
+    assert kept_bytes(step, FLAT, per_call, 4) == 2 * 20  # layers 0 and 4
+    assert kept_bytes(step, (1, 1, 3, 3, 3, 3, 1, 1), per_call, 2) == (1 + 3 + 3 + 1) * 20  # layers 0, 2, 4, 6
+    assert kept_bytes(step, FLAT, (), 1) == 0
+    assert kept_bytes(step, FLAT, per_call, CHECKPOINTING_OFF) == 0
+    # Every 4 fits at 160 without the keeps and needs 200 with them.
+    assert resolve_plan(step, FLAT, 160, kept_bytes_per_token=per_call) == PlanChoice(4, False, 160)
+    assert resolve_plan(step, FLAT, 200, kept_bytes_per_token=per_call) == PlanChoice(4, True, 200)
+    assert resolve_plan(step, FLAT, 200, kept_bytes_per_token=per_call, keep_allowed=False) == PlanChoice(
+        4, False, 160
+    )
+    # Full checkpointing over budget (its prediction is the measured 100) keeps nothing; with room it keeps all.
+    assert resolve_plan(step, FLAT, 99, kept_bytes_per_token=per_call) == PlanChoice(1, False, 100)
+    assert resolve_plan(step, FLAT, 260, floor_index=5, kept_bytes_per_token=per_call) == PlanChoice(1, True, 260)
+    assert resolve_plan(step, FLAT, 10**9, kept_bytes_per_token=per_call).keeps_first_pass is False  # off keeps none
+    assert resolve_plan(step, FLAT, 160) == PlanChoice(*resolve_policy(step, FLAT, 160)[:1], False, 160)
+
+
+@pytest.mark.parametrize("room", [True, False], ids=["keeps fit", "keeps do not fit"])
+def test_the_callback_measures_without_the_keeps_and_sets_them_with_the_plan(tmp_path, monkeypatch, room):
+    switched: list[bool] = []
+    keep = FirstPassKeep("test", lambda layer: 1, switched.append)
+    monkeypatch.setattr(gradient_checkpointing, "_first_pass_keeps", {"test": keep})
+    reading = _measured("dense", _LiveBytes())[2]
+    full = predict_peak(reading, FLAT, 1)
+    per_call = 2**16 if room else 2**30
+    context = dataclasses.replace(_CLEAN, kept_bytes_per_token=(per_call,) * LAYERS)
+    held = kept_bytes(reading, FLAT, context.kept_bytes_per_token, 1)
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        context,
+        total_device_bytes=int((full + 2**20 + (held if room else 0)) * 1.1 / DENSE_BUDGET_FRACTION),
+        floor_index=len(candidate_policies(LAYERS)) - 1,
+        reader=_reader(tracker),
+    )
+    assert switched == [False], "the step before the plan and the measured one run without the keeps"
+    _drive(callback, "dense", tracker, str(tmp_path), 3)
+    assert callback.plan.every_n_layers == 1
+    assert callback.plan.keeps_first_pass is room
+    assert switched == [False, room]
+    with open(tmp_path / RUN_PLAN_FILE) as f:
+        assert json.load(f)["keeps_first_pass"] is room
 
 
 if __name__ == "__main__":

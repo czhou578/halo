@@ -19,7 +19,7 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
-from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing import first_pass_keeps, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
@@ -30,11 +30,12 @@ from halo.models.gradient_checkpointing_plan import (
     candidate_policies,
     fingerprint_mismatches,
     is_largest_micro_batch,
+    kept_bytes,
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
-    resolve_policy,
+    resolve_plan,
 )
 from halo.models.introspection.loops import layer_passes
 from halo.runtime.consensus import (
@@ -259,6 +260,27 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
     return world_floor
 
 
+def restore_keep_allowed(output_dir: str, fingerprint: dict) -> bool:
+    """COLLECTIVE: False on every rank when any rank's copy of a previous run's record for these inputs is unfinished
+    and kept first-pass results, so a relaunch after an OOM under the keeps runs without them. Called only with a keep
+    registered, which every rank's environment sets alike."""
+    path = os.path.join(output_dir, RUN_PLAN_FILE)
+    guard = DeferredRankFailure(f"Reading {path} (delete it on every node to plan without its floor)", ValueError)
+    record = guard.run(lambda: _read_gradient_checkpointing_plan(path))
+    guard.reject()
+    blocked = (
+        record is not None
+        and not record.finished
+        and record.keeps_first_pass
+        and not fingerprint_mismatches(record.fingerprint, fingerprint)
+    )
+    if rank_max([int(blocked)])[0]:
+        if is_global_main_process():
+            logger.warning(f"{path} records an unfinished run that kept first-pass results: this run keeps none.")
+        return False
+    return True
+
+
 def build_plan_context(
     training_config,
     model,
@@ -286,7 +308,22 @@ def build_plan_context(
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         plans_unpacked_rows=bool(getattr(trainer_cls, "PLANS_UNPACKED_ROWS", False)),
+        kept_bytes_per_token=kept_bytes_per_layer(model),
     )
+
+
+def kept_bytes_per_layer(model) -> tuple[int, ...]:
+    """Per plan layer, the bytes per token the registered first-pass keeps hold for one checkpointed call; empty
+    without one."""
+    keeps = first_pass_keeps()
+    if not keeps:
+        return ()
+    return tuple(sum(keep.bytes_per_token(layer) for keep in keeps) for layer in plan_layers(model))
+
+
+def set_first_pass_keeps(enabled: bool) -> None:
+    for keep in first_pass_keeps():
+        keep.set_enabled(enabled)
 
 
 def build_plan_fingerprint(
@@ -329,11 +366,16 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         total_device_bytes: int,
         floor_index: int = 0,
         reader: MemoryReader = CUDA_MEMORY,
+        keep_allowed: bool = True,
     ):
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.floor_index = floor_index
         self.reader = reader
+        self.keep_allowed = keep_allowed
+        # Off until the plan prices them: the measured step runs without them, and so does the step before it.
+        if context.kept_bytes_per_token:
+            set_first_pass_keeps(False)
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
@@ -369,7 +411,16 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         largest = is_largest_micro_batch(world, self.context)
         floor = self.floor_index if largest else len(candidate_policies(self.context.num_layers)) - 1
-        every_n, predicted = resolve_policy(world, self.context.layer_passes, budget, floor)
+        # A shorter micro-batch than the largest bounds no later one's keeps.
+        choice = resolve_plan(
+            world,
+            self.context.layer_passes,
+            budget,
+            floor,
+            self.context.kept_bytes_per_token,
+            keep_allowed=self.keep_allowed and largest,
+        )
+        every_n, predicted = choice.every_n_layers, choice.predicted_peak
         if not largest and is_global_main_process():
             logger.warning(
                 f"The checkpointing plan keeps every layer checkpointed: its measured micro-batch carried "
@@ -377,9 +428,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"x max_length ({self.context.micro_batch_tokens}), so a later, longer one could outgrow any lighter "
                 "policy. Pack the rows (packing: true) to plan on them."
             )
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+        self.plan = GradientCheckpointingPlan(
+            every_n_layers=every_n, fingerprint=self.context.fingerprint, keeps_first_pass=choice.keeps_first_pass
+        )
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
+        if self.context.kept_bytes_per_token:
+            set_first_pass_keeps(choice.keeps_first_pass)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
@@ -388,8 +443,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 if self.floor_index
                 else ""
             )
+            keeps = ""
+            if self.context.kept_bytes_per_token:
+                held = kept_bytes(world, self.context.layer_passes, self.context.kept_bytes_per_token, every_n)
+                state_word = "on" if choice.keeps_first_pass else "off"
+                keeps = f", first-pass keeps {state_word} ({held / gib:.2f} GiB with them)"
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}{keeps}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
@@ -438,4 +498,9 @@ def build_gradient_checkpointing_plan_callback(
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    keep_allowed = (
+        restore_keep_allowed(training_config.output_dir, fingerprint) if context.kept_bytes_per_token else True
+    )
+    return GradientCheckpointingPlanCallback(
+        context, total_device_bytes=total_device_bytes, floor_index=floor_index, keep_allowed=keep_allowed
+    )
