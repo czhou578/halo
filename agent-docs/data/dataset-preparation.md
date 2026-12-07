@@ -275,9 +275,10 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
-A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
-`halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+A map's callable reaches its workers without a pickle per worker task (`_MapWorkerCallable`,
+`halo/data/pipeline/coordinated_map.py`). A forked worker takes it from the memory it inherited, and under another
+start method it is pickled once per map. A captured tokenizer is what makes this matter: Gemma 4's row processor
+pickles to 25.5 MiB in 5.6 s, and each worker takes 1.7 s to rebuild it.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

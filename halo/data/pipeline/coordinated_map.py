@@ -11,10 +11,12 @@ import os
 import shutil
 import types
 import uuid
+import weakref
 from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -55,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
+# The callables of the multi-worker maps in flight, by cache key: a forked worker takes its callable from here.
+_forked_map_callables: dict[str, Callable] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -146,25 +150,53 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
-def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
-    return ForkingPickler.loads(payload)
+def _forks_map_workers() -> bool:
+    """Whether a pool started now forks its workers, so they hold a copy of this process's memory."""
+    method = multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]
+    return method == "fork"
 
 
-class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+def _release_forked_map_callable(cache_key: str, fn: Callable) -> None:
+    if _forked_map_callables.get(cache_key) is fn:
+        del _forked_map_callables[cache_key]
+
+
+def _load_map_callable(payload: bytes | None, cache_key: str) -> Callable:
+    """The bare callable a :class:`_MapWorkerCallable` carries: unpickled from ``payload``, else, in a forked worker,
+    the one its parent registered under ``cache_key``. Raises where a worker forked before the registration."""
+    if payload is not None:
+        return ForkingPickler.loads(payload)
+    fn = _forked_map_callables.get(cache_key)
+    if fn is None:
+        raise RuntimeError(
+            f"A map worker holds no callable for {cache_key!r}: it was forked before the map registered it, so it "
+            "cannot inherit it. Start the map's pool after the map builds its callable, or set the multiprocess "
+            "start method to spawn, which pickles the callable instead."
+        )
+    return fn
+
+
+class _MapWorkerCallable:
+    """A multi-worker map callable that reaches each worker without a pickle per task, which costs seconds for a
+    captured tokenizer. A forked worker takes it from the memory it inherited, by ``cache_key``; under another start
+    method it is pickled once. ``cache_key`` rides along so the fingerprint ``datasets`` takes, which holds no
+    helper's source, changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._payload: bytes | None = None
+        self._inherited = _forks_map_workers()
+        if self._inherited:
+            _forked_map_callables[cache_key] = self._fn
+            weakref.finalize(self, _release_forked_map_callable, cache_key, self._fn)
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
+        if self._inherited:
+            return _load_map_callable, (None, self._cache_key)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))
@@ -314,7 +346,7 @@ def _cached_map_or_filter(
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        fn = _MapWorkerCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     source = dataset if decode_images else _with_undecoded_images(dataset)
     if json_typed:
@@ -561,7 +593,7 @@ def coordinated_pack(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
     if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+        pack = _MapWorkerCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
