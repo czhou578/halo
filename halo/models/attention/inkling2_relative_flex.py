@@ -16,6 +16,17 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
+from halo.models.gradient_checkpointing import (
+    FirstPassKeep,
+    RecomputeScope,
+    active_recompute_scope,
+    get_first_pass_keeps,
+    register_first_pass_keep,
+    unregister_first_pass_keep,
+)
+from halo.runtime.ranks import is_global_main_process
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -35,6 +46,17 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+
+# Off by default. On, a layer under reentrant gradient checkpointing keeps each attention call's output and LSE from
+# its first forward, and its recompute replays them instead of running the attention forward again.
+SAVE_ATTENTION_UNDER_CHECKPOINT_ENV = "HALO_SAVE_ATTENTION_UNDER_CHECKPOINT"
+# The keep's name among the first-pass keeps the gradient-checkpointing plan turns on or off.
+ATTENTION_KEEP = "inkling2_relative_flex_attention"
+# A call's slot in its checkpoint's recompute scope, and the key of what the first pass keeps there.
+_REPLAY_SLOT = "inkling2_relative_flex_replay"
+_KEPT = "kept"
+# The LSE's bytes per head and token, beside the output's head_dim at the run dtype.
+_LSE_BYTES = 4
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -124,6 +146,239 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def _flex(query, key, value, position_bias, block_mask: BlockMask, scaling: float):
+    """The compiled kernel's output and LSE over the padded rows, in the caller's grad mode."""
+    with torch.autocast(query.device.type, enabled=False):
+        out, aux = _compiled_flex(
+            query,
+            key,
+            value,
+            score_mod=_relative_score_mod(position_bias),
+            block_mask=block_mask,
+            scale=scaling,
+            enable_gqa=key.shape[1] != query.shape[1],
+            return_aux=AuxRequest(lse=True),
+            kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+        )
+    return out, aux.lse
+
+
+def is_attention_saved_under_checkpoint() -> bool:
+    return env_flag(SAVE_ATTENTION_UNDER_CHECKPOINT_ENV, False)
+
+
+class _KeepState:
+    """The keep's run-time switch, which the gradient-checkpointing plan sets, and the notes it logs once a
+    process."""
+
+    enabled = False
+    logged: set[str] = set()
+
+
+def _set_keeps_attention(enabled: bool) -> None:
+    _KeepState.enabled = enabled
+
+
+def _log_once(key: str, message: str, level: int = logging.INFO) -> None:
+    """Notes ``key`` on every rank, so each rank's checks can read it, and logs its line once on global rank 0."""
+    if key not in _KeepState.logged:
+        _KeepState.logged.add(key)
+        if is_global_main_process():
+            logger.log(level, f"{SAVE_ATTENTION_UNDER_CHECKPOINT_ENV}: {message}")
+
+
+def _kept_bytes_per_token(layer: torch.nn.Module) -> int:
+    """What one call of ``layer`` keeps per token: its output at the run dtype and its fp32 LSE, per head. 0 for a
+    layer whose attention is not ``inkling2_relative_flex``'s."""
+    attention = getattr(layer, "self_attn", None)
+    if (
+        not isinstance(attention, _ATTENTION_CLASSES)
+        or attention.config._attn_implementation != INKLING2_RELATIVE_FLEX
+    ):
+        return 0
+    params = list(attention.parameters())
+    # A frozen base weight carries the run dtype where an adapter's may be wider.
+    dtype = next((p.dtype for p in params if not p.requires_grad), params[0].dtype if params else torch.bfloat16)
+    return attention.num_heads * (attention.head_dim * dtype.itemsize + _LSE_BYTES)
+
+
+_ATTENTION_FIRST_PASS_KEEP = FirstPassKeep(ATTENTION_KEEP, _kept_bytes_per_token, _set_keeps_attention)
+
+
+def _replay_slot(module) -> tuple[RecomputeScope | None, dict | None]:
+    """The call's slot in its checkpoint's recompute scope: a training call of a checkpointed layer with the keep on.
+    Both passes take it, so the recompute reads the slot its first pass filled."""
+    if module is None or not _KeepState.enabled:
+        return None, None
+    scope = active_recompute_scope()
+    if scope is None:
+        if torch.is_grad_enabled() and getattr(module, "training", False):
+            _log_once(
+                "unscoped",
+                "an attention call trained outside a scoped checkpoint (a layer the plan leaves unchecked, or a "
+                "checkpoint Halo did not scope), so it keeps nothing.",
+            )
+        return None, None
+    if not scope.grad_enabled:
+        return None, None
+    return scope, scope.slot(module, _REPLAY_SLOT)
+
+
+def _layout(tensor: torch.Tensor) -> tuple:
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tensor.stride(),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+class _DeferredInputs:
+    """The kernel graph's saved inputs, packed as their index in the first pass, where nothing else keeps them, and
+    unpacked as the recompute's tensors of the same values and layout. So a kept call holds its output and LSE (and
+    the block mask's small tensors), not its query, key, value or relative logits. Saved-tensor hooks skip autograd's
+    version check, so the recompute's tensors' versions are recorded when bound and checked when unpacked."""
+
+    __slots__ = ("_inputs", "_layouts", "_versions", "aliased", "bound")
+
+    def __init__(self, inputs: tuple[torch.Tensor, ...]):
+        self._inputs: tuple[torch.Tensor, ...] | None = inputs
+        self._layouts = tuple(_layout(t) for t in inputs)
+        self._versions: tuple[int, ...] = ()
+        self.aliased = False
+        self.bound: tuple[torch.Tensor, ...] | None = None
+
+    def bind(self, tensors: tuple[torch.Tensor, ...]) -> None:
+        self.bound = tensors
+        self._versions = tuple(t._version for t in tensors)
+
+    def release(self) -> None:
+        self.bound = None
+
+    def pack(self, tensor: torch.Tensor):
+        for index, (inp, layout) in enumerate(zip(self._inputs, self._layouts, strict=True)):
+            if tensor is inp or _layout(tensor) == layout:
+                return index
+        if any(tensor.untyped_storage().data_ptr() == layout[0] for layout in self._layouts):
+            self.aliased = True  # a view of an input the index cannot stand for
+        return tensor
+
+    def unpack(self, packed):
+        if not isinstance(packed, int):
+            return packed
+        if self.bound is None:
+            raise RuntimeError(
+                f"{INKLING2_RELATIVE_FLEX}: a kept attention call's backward ran before its checkpoint recompute bound "
+                "the recomputed inputs."
+            )
+        tensor = self.bound[packed]
+        if tensor._version != self._versions[packed]:
+            raise RuntimeError(
+                f"{INKLING2_RELATIVE_FLEX}: the recompute's attention input {packed} (query, key, value, relative "
+                f"logits) was modified in place between its forward and its backward (version "
+                f"{self._versions[packed]} -> {tensor._version}), which the kept call's backward reads. Set "
+                f"{SAVE_ATTENTION_UNDER_CHECKPOINT_ENV}=0 or stop the in-place write."
+            )
+        if _layout(tensor)[1:] != self._layouts[packed][1:]:
+            raise RuntimeError(
+                f"{INKLING2_RELATIVE_FLEX}: the recompute's attention input {packed} has layout {_layout(tensor)[1:]}, "
+                f"the first pass's {self._layouts[packed][1:]}."
+            )
+        return tensor
+
+    def seal(self) -> None:
+        """After the first pass's call: drop the references to its inputs, so their memory goes with the layer's."""
+        self._inputs = None
+
+
+class _Roots(torch.autograd.Function):
+    """A fresh tensor on its input's storage, joined to a scalar leaf, so no AccumulateGrad node keeps its memory
+    alive, as a detached leaf's would."""
+
+    @staticmethod
+    def forward(ctx, anchor, tensor):
+        return tensor.new_empty(0).set_(
+            tensor.untyped_storage(), tensor.storage_offset(), tensor.shape, tensor.stride()
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, grad
+
+
+def _graph_roots(anchor: torch.Tensor, inputs) -> tuple[torch.Tensor, ...]:
+    """The kernel graph's inputs, laid out as the recompute hands them over: a view (the relative logits, transposed)
+    stays a view of a root on its base, as the compiled graphs guard on it. Each input has a root node of its own, so
+    reading one input's gradient at its edge runs no other input's view backward."""
+    roots = []
+    for t in inputs:
+        if t._base is None:
+            roots.append(_Roots.apply(anchor, t))
+        else:
+            roots.append(_Roots.apply(anchor, t._base).as_strided(t.shape, t.stride(), t.storage_offset()))
+    return tuple(roots)
+
+
+class _KeptCall(NamedTuple):
+    out: torch.Tensor
+    lse: torch.Tensor
+    edges: tuple
+    deferred: _DeferredInputs
+
+
+def _first_pass_kept_for_replay(slot: dict, inputs, block_mask: BlockMask, scaling: float):
+    """The first, no-grad pass of a reentrant checkpoint: run the training graph, whose saved output and LSE the slot
+    keeps for the recompute. Its inputs are packed out of the graph."""
+    anchor = torch.zeros((), device=inputs[0].device, requires_grad=True)
+    with torch.enable_grad():
+        roots = _graph_roots(anchor, inputs)
+        deferred = _DeferredInputs(roots)
+        with torch.autograd.graph.saved_tensors_hooks(deferred.pack, deferred.unpack):
+            out, lse = _flex(*roots, block_mask, scaling)
+    deferred.seal()
+    if deferred.aliased:
+        _log_once(
+            "aliased",
+            "the attention graph saved a view of one of its inputs that the kept call cannot hand back from the "
+            "recompute, so nothing is kept: the recompute runs the attention forward again, as with the switch off.",
+            logging.WARNING,
+        )
+    else:
+        edges = tuple(torch.autograd.graph.get_gradient_edge(root) for root in roots)
+        slot[_KEPT] = _KeptCall(out, lse, edges, deferred)
+    return out.detach(), lse.detach()
+
+
+class _ReplayedFlexAttention(torch.autograd.Function):
+    """The recompute's attention: the first pass's output and LSE, and FlexAttention's backward over the first pass's
+    graph, its saved inputs unpacked as the recomputed ones. The kept tensors go with the backward."""
+
+    @staticmethod
+    def forward(ctx, kept: _KeptCall, query, key, value, position_bias):
+        kept.deferred.bind((query, key, value, position_bias))
+        ctx.kept = kept
+        return kept.out.detach(), kept.lse.detach()
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_lse):
+        kept, ctx.kept = ctx.kept, None
+        if kept is None:
+            raise RuntimeError(
+                f"{INKLING2_RELATIVE_FLEX}: a kept attention call's backward ran twice (a backward through a graph "
+                f"kept with retain_graph=True); its kept tensors went with the first. Set "
+                f"{SAVE_ATTENTION_UNDER_CHECKPOINT_ENV}=0 to backward twice."
+            )
+        try:
+            grads = torch.autograd.grad(
+                (kept.out, kept.lse), kept.edges, (grad_out.to(kept.out.dtype), grad_lse), allow_unused=True
+            )
+        finally:
+            kept.deferred.release()
+        return (None, *grads)
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -201,26 +456,26 @@ def inkling2_relative_flex_attention(
     else:
         # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
-    records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
-    if records_grad:
-        # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
-        query, key, value, position_bias = (
-            t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
-        )
-    with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out, aux = _compiled_flex(
-            query,
-            key,
-            value,
-            score_mod=_relative_score_mod(position_bias),
-            block_mask=block_mask,
-            scale=scaling,
-            enable_gqa=key.shape[1] != query.shape[1],
-            return_aux=AuxRequest(lse=True),
-            kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
-        )
+    inputs = (query, key, value, position_bias)
+    scope, slot = _replay_slot(module)
+    if slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+        out, lse = _first_pass_kept_for_replay(slot, inputs, block_mask, scaling)
+    elif slot is not None and scope.is_recompute and torch.is_grad_enabled() and _KEPT in slot:
+        out, lse = _ReplayedFlexAttention.apply(slot.pop(_KEPT), *inputs)
+    else:
+        if slot is not None and not scope.is_recompute:
+            _log_once(
+                "non-reentrant",
+                "a non-reentrant checkpoint records the attention graph in its first pass, so nothing is kept.",
+            )
+        records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in inputs)
+        if records_grad:
+            # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
+            inputs = tuple(t if t.requires_grad else t.detach().requires_grad_() for t in inputs)
+        with torch.set_grad_enabled(records_grad):
+            out, lse = _flex(*inputs, block_mask, scaling)
     out = out[:, :, :length]
-    lse = aux.lse[:, :, :length]
+    lse = lse[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
@@ -228,6 +483,15 @@ def inkling2_relative_flex_attention(
 
 
 def register_inkling2_relative_flex() -> str:
+    """Also registers the attention keep when ``HALO_SAVE_ATTENTION_UNDER_CHECKPOINT`` is on, switched on at its first
+    registration and left as the gradient-checkpointing plan sets it after that, and unregisters it when off."""
+    if is_attention_saved_under_checkpoint():
+        if ATTENTION_KEEP not in {keep.name for keep in get_first_pass_keeps()}:
+            register_first_pass_keep(_ATTENTION_FIRST_PASS_KEEP)
+            _set_keeps_attention(True)
+    else:
+        unregister_first_pass_keep(ATTENTION_KEEP)
+        _set_keeps_attention(False)
     if INKLING2_RELATIVE_FLEX not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_mask)

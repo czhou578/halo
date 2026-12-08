@@ -132,7 +132,7 @@ def test_the_recompute_releases_its_slots():
         scope.slot(owner, "dispatch")["v"] = 1
     with scope:
         assert scope.slot(owner, "dispatch")["v"] == 1
-    with scope, pytest.raises(RuntimeError, match="different path"):
+    with scope, pytest.raises(RuntimeError, match="recomputed a second time"):
         scope.slot(owner, "dispatch")
 
 

@@ -5,6 +5,7 @@ replacement that keeps a transformers layer checkpointing."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import inspect
 import logging
@@ -34,12 +35,14 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "_spent", "grad_enabled")
 
     def __init__(self):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
+        # Set once a recompute has freed the slots: a second recompute of the frame has nothing to replay.
+        self._spent = False
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
@@ -52,6 +55,12 @@ class RecomputeScope:
         key = (id(owner), name)
         index = self._cursors.get(key, 0)
         self._cursors[key] = index + 1
+        if self._spent:
+            raise RuntimeError(
+                f"{type(owner).__name__}: a checkpoint frame recomputed a second time, as a backward through a graph "
+                f"kept with retain_graph=True does; its first-pass '{name}' results were freed by the first recompute. "
+                "Run one backward per forward through a scoped checkpoint."
+            )
         slots = self._slots.setdefault(key, [])
         if index == len(slots):
             if self.is_recompute:
@@ -75,6 +84,7 @@ class RecomputeScope:
         # with it every layer's replay cache, DeepEP receive buffers included.
         if self.is_recompute:
             self._slots.clear()
+            self._spent = True
         return False
 
 
@@ -253,10 +263,44 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
 
+@dataclasses.dataclass(frozen=True)
+class FirstPassKeep:
+    """A feature that keeps first-pass results of a checkpointed layer for its recompute, registered while it is
+    switched on. ``bytes_per_token(layer)`` is what one call of ``layer`` keeps per token it carries, 0 for a layer it
+    keeps nothing on; a layer it keeps on runs its checkpoint in a recompute scope. ``set_enabled`` turns the keeping
+    on or off at run time (the gradient-checkpointing plan turns it off where the budget cannot hold it)."""
+
+    name: str
+    bytes_per_token: Callable[[nn.Module], int]
+    set_enabled: Callable[[bool], None]
+
+
+_first_pass_keeps: dict[str, FirstPassKeep] = {}
+
+
+def register_first_pass_keep(keep: FirstPassKeep) -> None:
+    _first_pass_keeps[keep.name] = keep
+
+
+def unregister_first_pass_keep(name: str) -> None:
+    _first_pass_keeps.pop(name, None)
+
+
+def get_first_pass_keeps() -> tuple[FirstPassKeep, ...]:
+    return tuple(_first_pass_keeps.values())
+
+
+def _keeps_on(layer: nn.Module) -> bool:
+    return any(keep.bytes_per_token(layer) > 0 for keep in _first_pass_keeps.values())
+
+
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
+        func = self._gradient_checkpointing_func
+        if _first_pass_keeps and not getattr(func, "_ep_scoped", False) and _keeps_on(self):
+            self._gradient_checkpointing_func = scoped_checkpoint_func(func)
     return _stock_layer_call(self, *args, **kwargs)
 
 
