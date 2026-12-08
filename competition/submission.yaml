@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton kernels, one batched attention call and a loop-aware checkpointing plan make Inkling-2-Mini LoRA SFT 1.94x faster on one B300"
+title: "Fused Triton kernels, one batched attention call, a loop-aware checkpointing plan and kept attention outputs make Inkling-2-Mini LoRA SFT 1.998x faster on one B300"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Eight changes to Halo's Inkling 2 path, in halo/kernels/, halo/models/ and halo/callbacks/. Triton kernels fuse the softcapped SwiGLU of the experts (a fifth combine in Halo's own fused GLU kernel), the block and message attention residuals, the query, key and value head norms with the relative-logit clips, the four short convolutions of a layer, and Inkling-2-Mini's message gate: its two norms as one kernel and its tanh and combine as another, around its matmuls. The relative FlexAttention runs a padded batch as one call, not one call per row. The message gate's forget and message projections run as one matmul, and where the gate kernel is off, its q, k and v gates share one hidden-state norm. With HALO_GRADIENT_CHECKPOINTING_PLAN=auto, Halo's gradient checkpointing plan also prices Inkling-2-Mini's looped layers and unpacked SFT rows. After one measured step, it checkpoints only every k-th layer, or none, while the predicted peak fits the memory budget. The kernels replace chains of small launches and lower the peak memory; the plan trades free memory for less recompute where a step leaves memory unused. The loss matches the base within the kit's checks at all 11 points."
+description: "Nine changes to Halo's Inkling 2 path, in halo/kernels/, halo/models/ and halo/callbacks/. Triton kernels fuse the softcapped SwiGLU of the experts (a fifth combine in Halo's own fused GLU kernel), the block and message attention residuals, the query, key and value head norms with the relative-logit clips, the four short convolutions of a layer, and Inkling-2-Mini's message gate: its two norms as one kernel and its tanh and combine as another, around its matmuls. The relative FlexAttention runs a padded batch as one call, not one call per row. The message gate's forget and message projections run as one matmul, and where the gate kernel is off, its q, k and v gates share one hidden-state norm. With HALO_GRADIENT_CHECKPOINTING_PLAN=auto, Halo's gradient checkpointing plan also prices Inkling-2-Mini's looped layers and unpacked SFT rows. After one measured step, it checkpoints only every k-th layer, or none, while the predicted peak fits the memory budget. With HALO_SAVE_ATTENTION_UNDER_CHECKPOINT=1, a checkpointed Inkling 2 layer keeps each relative-attention call's output and LSE from its first pass, so the recompute runs no attention forward again; the plan turns this keep on only where its predicted peak with the kept bytes fits the budget. The kernels replace chains of small launches and lower the peak memory; the plan and the keep trade free memory for less recompute where a step leaves memory unused. The loss matches the base within the kit's checks at all 11 points."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "HALO_GRADIENT_CHECKPOINTING_PLAN=auto python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 16384x1"       # ONE command that reproduces your result
+  command: "HALO_GRADIENT_CHECKPOINTING_PLAN=auto HALO_SAVE_ATTENTION_UNDER_CHECKPOINT=1 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 16384x1"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B300"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 8     # how long the command takes on that hardware
+  minutes: 6     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,28 +72,28 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 3529.4
-  value: 6828.1
+  baseline: 3499.4
+  value: 6993.5
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.9346 (+93.46%):
+    warm-up launch per side, 3 interleaved repeats per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 1.9985 (+99.85%):
     the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
-    GiB, base/head: seq 1k, batch 1 53.6/68.5; seq 1k, largest batch that fits (32) 189.0/159.6; seq 2k, batch 1 58.0/87.7;
-    seq 2k, largest batch that fits (16) 189.0/159.6; seq 4k, batch 1 66.7/126.2; seq 4k, largest batch that fits (12) 258.9/214.8;
-    seq 8k, batch 1 84.2/184.6; seq 8k, largest batch that fits (6) 258.9/214.8; seq 16k, batch 1 119.1/104.4; seq 16k, largest
-    batch that fits (3) 258.9/214.8; seq 32k, batch 1 189.0/159.6; seq 32k, largest batch that fits (1) 189.0/159.6. Median
-    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 33.3/34.1; seq 1k, largest batch that fits (32) 45.5/38.9;
-    seq 2k, batch 1 35.1/34.7; seq 2k, largest batch that fits (16) 43.3/39.3; seq 4k, batch 1 35.5/33.0; seq 4k, largest
-    batch that fits (12) 47.5/41.0; seq 8k, batch 1 36.5/34.9; seq 8k, largest batch that fits (6) 46.8/42.2; seq 16k, batch
-    1 39.2/37.1; seq 16k, largest batch that fits (3) 48.4/41.6; seq 32k, batch 1 46.1/41.5; seq 32k, largest batch that fits
-    (1) 46.1/41.5. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 35.1/35.6; seq
-    1k, largest batch that fits (32) 84.2/53.4; seq 2k, batch 1 37.4/36.4; seq 2k, largest batch that fits (16) 77.6/54.6;
-    seq 4k, batch 1 39.7/35.7; seq 4k, largest batch that fits (12) 99.6/65.6; seq 8k, batch 1 44.8/39.8; seq 8k, largest
-    batch that fits (6) 98.3/69.1; seq 16k, batch 1 56.9/47.8; seq 16k, largest batch that fits (3) 103.0/73.0; seq 32k, batch
-    1 86.6/68.2; seq 32k, largest batch that fits (1) 86.6/68.2. Step-1 gradient norm, the base''s median and range and the
-    head''s median, printed and not judged: seq 1k, batch 1 0.8 (0.8 to 0.8)/0.6; seq 1k, largest batch that fits (32) 0.2
-    (0.2 to 0.2)/0.2; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (16) 0.2 (0.2 to 0.2)/0.2; seq
-    4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (12) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2
+    GiB, base/head: seq 1k, batch 1 53.6/68.5; seq 1k, largest batch that fits (32) 189.0/168.9; seq 2k, batch 1 58.0/87.7;
+    seq 2k, largest batch that fits (16) 189.0/168.9; seq 4k, batch 1 66.7/126.2; seq 4k, largest batch that fits (12) 258.9/214.8;
+    seq 8k, batch 1 84.2/184.9; seq 8k, largest batch that fits (6) 258.9/214.8; seq 16k, batch 1 119.1/109.0; seq 16k, largest
+    batch that fits (3) 258.9/214.8; seq 32k, batch 1 189.0/168.9; seq 32k, largest batch that fits (1) 189.0/168.9. Median
+    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 35.3/34.9; seq 1k, largest batch that fits (32) 44.9/42.1;
+    seq 2k, batch 1 35.4/36.7; seq 2k, largest batch that fits (16) 45.0/41.7; seq 4k, batch 1 36.4/34.0; seq 4k, largest
+    batch that fits (12) 49.2/42.5; seq 8k, batch 1 36.6/36.2; seq 8k, largest batch that fits (6) 49.4/42.2; seq 16k, batch
+    1 40.1/39.9; seq 16k, largest batch that fits (3) 47.5/43.2; seq 32k, batch 1 43.7/40.3; seq 32k, largest batch that fits
+    (1) 43.7/40.3. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 37.3/36.5; seq
+    1k, largest batch that fits (32) 83.6/56.1; seq 2k, batch 1 37.8/38.5; seq 2k, largest batch that fits (16) 79.3/56.2;
+    seq 4k, batch 1 40.6/36.6; seq 4k, largest batch that fits (12) 101.0/67.1; seq 8k, batch 1 44.9/40.8; seq 8k, largest
+    batch that fits (6) 101.1/69.2; seq 16k, batch 1 57.8/49.7; seq 16k, largest batch that fits (3) 102.0/74.6; seq 32k,
+    batch 1 84.2/64.1; seq 32k, largest batch that fits (1) 84.2/64.1. Step-1 gradient norm, the base''s median and range
+    and the head''s median, printed and not judged: seq 1k, batch 1 0.8 (0.8 to 0.8)/0.6; seq 1k, largest batch that fits
+    (32) 0.2 (0.2 to 0.2)/0.2; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (16) 0.2 (0.2 to 0.2)/0.2;
+    seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (12) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2
     to 0.2)/0.2; seq 8k, largest batch that fits (6) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k,
     largest batch that fits (3) 0.2 (0.2 to 0.2)/0.2; seq 32k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 32k, largest batch that fits
     (1) 0.2 (0.2 to 0.2)/0.2. The update record, printed and not judged: the fewest parameters an optimizer step ran over
@@ -106,41 +106,41 @@ result:
     seq 32k, batch 1 240/240, as the first base repeat; seq 32k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 2228.6
-    value: 3619.7
+    baseline: 2063.2
+    value: 3341.3
   - label: seq 1k, largest batch that fits (32)
-    baseline: 3380.9
-    value: 9055.9
+    baseline: 3375.1
+    value: 9531.0
   - label: seq 2k, batch 1
-    baseline: 3481.2
-    value: 6545.6
+    baseline: 3462.1
+    value: 6225.7
   - label: seq 2k, largest batch that fits (16)
-    baseline: 3827.2
-    value: 8604.9
+    baseline: 3826.5
+    value: 9238.9
   - label: seq 4k, batch 1
-    baseline: 3915.5
-    value: 8387.5
+    baseline: 3911.2
+    value: 8484.5
   - label: seq 4k, largest batch that fits (12)
-    baseline: 3902.3
-    value: 8041.3
+    baseline: 3895.1
+    value: 8001.7
   - label: seq 8k, batch 1
-    baseline: 3944.9
-    value: 8675.8
+    baseline: 3941.9
+    value: 8592.9
   - label: seq 8k, largest batch that fits (6)
-    baseline: 3927.8
-    value: 7323.4
+    baseline: 3919.8
+    value: 7290.5
   - label: seq 16k, batch 1
-    baseline: 3715.0
-    value: 6132.5
+    baseline: 3711.5
+    value: 6961.3
   - label: seq 16k, largest batch that fits (3)
-    baseline: 3702.4
-    value: 6294.8
+    baseline: 3695.7
+    value: 6269.7
   - label: seq 32k, batch 1
-    baseline: 3238.6
-    value: 4924.6
+    baseline: 3235.6
+    value: 5756.4
   - label: seq 32k, largest batch that fits (1)
-    baseline: 3238.6
-    value: 4924.6
+    baseline: 3235.6
+    value: 5756.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -216,10 +216,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/runs/x1-row-7b65f7bc/result.json", "competition/runs/g-row-f1fec52b/result.json", "competition/runs/v2-row-267d456a/result.json", "competition/runs/v2-row-267d456a-run1/result.json", "competition/runs/s1-ab-2e483ae6/result.json"]       # paths with logs, traces or profiles
+artifacts: ["competition/runs/attn-save-row-429f6e19/result.json", "competition/runs/attn-save-cold-measure/base.txt", "competition/runs/attn-save-cold-measure/head.txt", "competition/runs/x1-row-7b65f7bc/result.json", "competition/runs/g-row-f1fec52b/result.json", "competition/runs/v2-row-267d456a/result.json", "competition/runs/v2-row-267d456a-run1/result.json", "competition/runs/s1-ab-2e483ae6/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-fable-5-2"}, {name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The result block is the full row of commit 7b65f7bc with HALO_GRADIENT_CHECKPOINTING_PLAN=auto on one Modal B300 with an unmodified kit: gain 1.935, all checks ok at the 11 points. The submitted code is 77293a25, which adds only a check in the plan's measured step (each layer's call count against the config's loop passes); measure on 77293a25 at 16k, batch 1 and 1k, batch 32 with the plan on finished every step, and the check passed. Earlier full rows: f1fec52b without the plan gave 1.766, and 267d456a without the message-gate kernels gave 1.507 and 1.560; all result.json files are in artifacts. The plan adds 24 to 36% at batch 1 from 1k to 8k; at the other six points the speedup is within 0.2% of the f1fec52b row's, as the plan keeps every layer checkpointed there. The batch-1 points from 1k to 8k depend on the host CPU: the same code gave 1.507 and 1.560 on two hosts, and this row ran on a fast one (the base ran 1k, batch 1 at 2,229 tokens/s, against 899 on a slow host), so a slow host gives a lower total. The commits after 77293a25 on this branch change only this manifest, SUBMISSION.md and run records."           # free form: anything else the judges should know
-limitations: "Measured on one B300 with LoRA on Inkling-2-Mini only: no other GPU type, no multi-GPU run and no full fine-tune was measured. At batch 1 up to 8k tokens the step is partly bound by the CPU, so the gain at those points depends on the host. With the checkpointing plan on, the head uses more memory than the base at batch 1 from 1k to 8k (up to 184.6 against 84.2 GiB at 8k, batch 1); every point still fits at the base's batch size. The plan runs only with HALO_GRADIENT_CHECKPOINTING_PLAN=auto and only for SFT; other trainers refuse it on unpacked rows. It decides from one measured step, so close to its budget two runs can choose different plans. A full fine-tune trains the residual queries and the head-norm scales, so its attention residuals and head norms run the eager path. A LoRA adapter on the message gate's forget or message projection keeps the gate's norm kernel but runs its tanh and combine eagerly. The kernels take bf16 or fp32 inputs on CUDA; another dtype, a CPU run and a KV cache run the stock modules. On one GPU the attention graphs compile in the first steps of a run. The batched attention call, the shared gate norm and the joined gate projections have no environment switch; each of the five Triton kernels has one."     # free form: where it does not help, what it costs, what you did not test
+notes: "The result block is the full row of commit 429f6e19 with HALO_GRADIENT_CHECKPOINTING_PLAN=auto and HALO_SAVE_ATTENTION_UNDER_CHECKPOINT=1 on one Modal B300 with an unmodified kit: gain 1.998, all checks ok at the 11 points. The submitted code is b9a6dc1e, the merge of 429f6e19 into work, with the same tree. Earlier full rows: 7b65f7bc (the plan without the keep) gave 1.935, f1fec52b without the plan 1.766, and 267d456a without the message-gate kernels 1.507 and 1.560; all result.json files are in artifacts. Against the 7b65f7bc row, the keep adds 5 to 17% at 1k batch 32, 2k batch 16, 16k batch 1 and 32k batch 1, where the plan turned it on; at 4k batch 12, 8k batch 6 and 16k batch 3 the plan kept it off, and the speedup is within 0.5% of that row's. 2k batch 1 is 4.4% below that row's. The batch-1 points from 1k to 8k depend on the host CPU: this row's base ran 1k, batch 1 at 2,063 tokens/s, against 2,229 in the 7b65f7bc row and 899 on a slow host, so a slow host gives a lower total. Reproduce check of run.command at 16k, batch 1 from an empty scratch root and HF cache with no token, on one Modal B300: 335 s cold and 122 s for a second launch on b9a6dc1e (6,880.5 and 6,939.7 tokens/s), 349 s and 175 s on the base (3,692.6 and 3,705.9 tokens/s), the same batch_digests_sha256 (eee9c032) in all four launches (competition/runs/attn-save-cold-measure/). The commits after b9a6dc1e on this branch change only this manifest, SUBMISSION.md and run records."           # free form: anything else the judges should know
+limitations: "Measured on one B300 with LoRA on Inkling-2-Mini only: no other GPU type, no multi-GPU run and no full fine-tune was measured. At batch 1 up to 8k tokens the step is partly bound by the CPU, so the gain at those points depends on the host. With the checkpointing plan on, the head uses more memory than the base at batch 1 from 1k to 8k (up to 184.9 against 84.2 GiB at 8k, batch 1); every point still fits at the base's batch size. The plan runs only with HALO_GRADIENT_CHECKPOINTING_PLAN=auto and only for SFT; other trainers refuse it on unpacked rows. It decides from one measured step, so close to its budget two runs can choose different plans. A full fine-tune trains the residual queries and the head-norm scales, so its attention residuals and head norms run the eager path. A LoRA adapter on the message gate's forget or message projection keeps the gate's norm kernel but runs its tanh and combine eagerly. The attention keep holds 6,240 bytes per token per call of a checkpointed layer on Inkling-2-Mini; under the plan it is on only where the predicted peak fits (off at 4k batch 12, 8k batch 6 and 16k batch 3 here), and without the plan every checkpointed layer keeps, with no budget check. It needs a reentrant checkpoint, and a second backward through the same graph (retain_graph=True) raises. The kernels take bf16 or fp32 inputs on CUDA; another dtype, a CPU run and a KV cache run the stock modules. On one GPU the attention graphs compile in the first steps of a run. The batched attention call, the shared gate norm and the joined gate projections have no environment switch; each of the five Triton kernels and the attention keep has one."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
