@@ -234,14 +234,17 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    text_mode = config.mode == "text"
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
-        batched=config.mode == "text",
+        batched=text_mode,
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
+        # The raw-text batch map captures its encoder, not the tokenizer, so the tokenizer keys its cache here.
+        cache_key_extras={"tokenizer": tokenizer} if text_mode else None,
     )
     tokenized = _drop_rejected_rows(
         tokenized,

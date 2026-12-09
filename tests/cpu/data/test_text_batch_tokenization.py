@@ -34,12 +34,12 @@ def _isolated_datasets_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
 
 
-def _byte_level_tokenizer(cls=PreTrainedTokenizerFast) -> PreTrainedTokenizerFast:
+def _byte_level_tokenizer(cls=PreTrainedTokenizerFast, vocab_size: int = 320) -> PreTrainedTokenizerFast:
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
-        vocab_size=320, special_tokens=["<pad>", "<eos>"], initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+        vocab_size=vocab_size, special_tokens=["<pad>", "<eos>"], initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
     )
     backend.train_from_iterator(_CORPUS, trainer=trainer)
     return cls(tokenizer_object=backend, eos_token="<eos>", pad_token="<pad>")
@@ -173,6 +173,18 @@ def test_a_proxy_that_reports_a_fast_class_keeps_its_own_call():
     ids = resolve_text_encoder(proxy)(texts)
     assert proxy.calls == len(texts)
     assert ids == [proxy._wrapped(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+
+
+def test_two_tokenizers_over_one_dataset_do_not_share_a_cache():
+    """The batch map captures its encoder, not the tokenizer: the tokenizer must still key the map's cache, or a
+    second tokenizer with the same EOS id reads the first one's rows."""
+    texts = [text for text in _TEXTS if text]
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    first, second = _byte_level_tokenizer(), _byte_level_tokenizer(vocab_size=280)
+    assert first.eos_token_id == second.eos_token_id
+    for tokenizer in (first, second):
+        baked = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
+        assert baked["input_ids"] == _per_text_rows(tokenizer, texts, 16, True, True)["input_ids"]
 
 
 @pytest.mark.parametrize("num_proc", [1, 2])

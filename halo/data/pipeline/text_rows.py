@@ -196,6 +196,8 @@ def resolve_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]]
                 "probe, so raw text is encoded one text at a time through the tokenizer."
             )
         return encode_each
+    if is_global_main_process():
+        logger.info(f"{tokenizer.name_or_path}: raw text is encoded in batches on the tokenizer's Rust backend.")
     return encode_batch
 
 
@@ -209,13 +211,16 @@ def build_text_batch_processor(
     """Batched map for raw-text (pretraining) documents, each batch encoded in one call (:func:`resolve_text_encoder`):
     a trailing EOS per document so packing keeps boundaries, the typed rejection row for empty text or a missing
     ``text_field``. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it,
-    ``bfd`` drops it)."""
+    ``bfd`` drops it). Its closure holds the encoder, not the tokenizer, so a caller keys the map's cache on the
+    tokenizer through ``cache_key_extras``."""
     encode = resolve_text_encoder(tokenizer)
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
     rejection = build_rejection_row()
+    # The two lists, not the dict: the cache key reads captured lists by content and skips a dict.
+    rejected_ids, rejected_mask = rejection["input_ids"], rejection["attention_mask"]
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         texts = batch.get(text_field) or [None] * len(next(iter(batch.values()), []))
@@ -224,8 +229,8 @@ def build_text_batch_processor(
         input_ids, attention_mask = [], []
         for index in range(len(texts)):
             if index not in encoded:
-                input_ids.append(rejection["input_ids"])
-                attention_mask.append(rejection["attention_mask"])
+                input_ids.append(rejected_ids)
+                attention_mask.append(rejected_mask)
                 continue
             ids = encoded[index]
             if cap is not None and len(ids) > cap:
