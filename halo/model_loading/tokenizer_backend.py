@@ -79,7 +79,9 @@ class GigatokenTokenizerProxy:
         return (_rebuild_proxy, (self._wrapped,))
 
 
-def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
+def build_equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
+    """Texts a second encoder must turn into the tokenizer's own ids: plain, unicode and code text, the special tokens
+    joined by text, and a rendered chat turn where the tokenizer has a template."""
     probes = list(_PROBE_TEXTS)
     special_tokens = [tok for tok in tokenizer.all_special_tokens if isinstance(tok, str)]
     if special_tokens:
@@ -102,7 +104,7 @@ def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
 
 def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: GigatokenTokenizerProxy) -> None:
     """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated or truncated."""
-    for text in _equivalence_probes(tokenizer):
+    for text in build_equivalence_probes(tokenizer):
         for add_special_tokens in (False, True):
             for extra in ({}, {"truncation": True, "max_length": _TRUNCATION_PROBE_LENGTH}):
                 expected = tokenizer(text, add_special_tokens=add_special_tokens, **extra)["input_ids"]

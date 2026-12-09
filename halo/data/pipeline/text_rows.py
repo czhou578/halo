@@ -1,10 +1,12 @@
-"""Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
+"""Text row processors: the per-row chat render and tokenization, and the batched raw-text tokenization, a coordinated
+map runs over a text corpus."""
 
 import functools
+import logging
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -19,7 +21,14 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.tokenizer_backend import build_equivalence_probes
 from halo.models.introspection.context_window import is_bounded_length
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+# The methods a tokenizer's own call runs before its Rust backend: a class that overrides one may change the ids.
+_BASE_ENCODE_PATH = ("__call__", "_call_one", "_encode_plus", "_batch_encode_plus")
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -152,31 +161,79 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def resolve_text_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
+    """The ids of a batch of texts, with no special tokens added and none truncated: one ``encode_batch_fast`` call on
+    a fast tokenizer's Rust backend, which skips the character offsets, where it gives the tokenizer's own call's ids
+    on every probe; else that call per text. The class must keep the base encode path, and the backend's truncation,
+    padding and special-token splitting must match what the call sets. ``type()``, not ``isinstance()``: the
+    gigatoken proxy reports the wrapped class and encodes through gigatoken."""
+
+    def encode_each(texts: list[str]) -> list[list[int]]:
+        return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+
+    cls = type(tokenizer)
+    if not issubclass(cls, PreTrainedTokenizerFast) or any(
+        getattr(cls, name, None) is not getattr(PreTrainedTokenizerFast, name, None) for name in _BASE_ENCODE_PATH
+    ):
+        return encode_each
+    backend = tokenizer.backend_tokenizer
+    if (
+        not hasattr(backend, "encode_batch_fast")
+        or backend.truncation is not None
+        or backend.padding is not None
+        or backend.encode_special_tokens != bool(getattr(tokenizer, "split_special_tokens", False))
+    ):
+        return encode_each
+
+    def encode_batch(texts: list[str]) -> list[list[int]]:
+        return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+    probes = build_equivalence_probes(tokenizer)
+    if encode_batch(probes) != encode_each(probes):
+        if is_global_main_process():
+            logger.info(
+                f"{tokenizer.name_or_path}: the Rust backend's batch encode differs from the tokenizer's own call on a "
+                "probe, so raw text is encoded one text at a time through the tokenizer."
+            )
+        return encode_each
+    return encode_batch
+
+
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched map for raw-text (pretraining) documents, each batch encoded in one call (:func:`resolve_text_encoder`):
+    a trailing EOS per document so packing keeps boundaries, the typed rejection row for empty text or a missing
+    ``text_field``. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it,
+    ``bfd`` drops it)."""
+    encode = resolve_text_encoder(tokenizer)
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    rejection = build_rejection_row()
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+        texts = batch.get(text_field) or [None] * len(next(iter(batch.values()), []))
+        kept = [index for index, text in enumerate(texts) if isinstance(text, str) and text]
+        encoded = dict(zip(kept, encode([texts[index] for index in kept]), strict=True))
+        input_ids, attention_mask = [], []
+        for index in range(len(texts)):
+            if index not in encoded:
+                input_ids.append(rejection["input_ids"])
+                attention_mask.append(rejection["attention_mask"])
+                continue
+            ids = encoded[index]
+            if cap is not None and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            if add_eos:
+                ids = [*ids, eos_id]
+            input_ids.append(ids)
+            attention_mask.append([1] * len(ids))
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
 
-    return process_row
+    return process_batch
